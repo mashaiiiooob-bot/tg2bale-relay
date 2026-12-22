@@ -1,32 +1,33 @@
 name: relay
 
-# Bounded, scheduled relay runs. NOT a 24/7 service: see README "What GitHub Actions can and cannot do".
 on:
   schedule:
-    - cron: "17 */6 * * *"        # GitHub may delay or skip scheduled runs
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       run_seconds:
-        description: "Seconds to poll before draining and exiting"
+        description: "Relay cycle duration in seconds"
+        type: string
+        required: false
         default: "20400"
 
 permissions:
-  contents: write                  # encrypted state branch
-  actions: write                   # dispatch the next workflow cycle
+  contents: write
+  actions: write
 
 concurrency:
-  group: tg2bale-relay             # one run at a time: never two writers on the state
+  group: tg2bale-relay
   cancel-in-progress: false
 
 jobs:
   relay:
-    if: ${{ vars.RELAY_ENABLED != 'false' }}   # set repository variable RELAY_ENABLED=false to pause
+    if: ${{ vars.RELAY_ENABLED != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       PYTHONUNBUFFERED: "1"
       DATA_DIR: ${{ github.workspace }}/data
-      RUN_SECONDS: ${{ inputs.run_seconds || '20400' }}
+      RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '20400' }}
       DRAIN_SECONDS: ${{ vars.DRAIN_SECONDS || '300' }}
       LOG_JSON: "true"
       WORKERS: ${{ vars.WORKERS || '4' }}
@@ -38,6 +39,7 @@ jobs:
       PART_LABEL: ${{ vars.PART_LABEL || 'Part {i}/{n}' }}
       MAX_MESSAGE_AGE_HOURS: ${{ vars.MAX_MESSAGE_AGE_HOURS || '48' }}
       AMBIGUOUS_POLICY: ${{ vars.AMBIGUOUS_POLICY || 'resend' }}
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,9 +58,10 @@ jobs:
           fi
           ffmpeg -version | head -n1
 
-      - run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
-      - name: Validate configuration (no network, no secrets printed)
+      - name: Validate configuration
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -69,7 +72,7 @@ jobs:
           BALE_TOKEN_C: ${{ secrets.BALE_TOKEN_C }}
         run: python -m tg2bale_relay check-config
 
-      - name: Restore state (fails closed if saved state cannot be read)
+      - name: Restore state
         env:
           GITHUB_TOKEN: ${{ github.token }}
           STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
@@ -88,9 +91,13 @@ jobs:
           BALE_TOKEN_B: ${{ secrets.BALE_TOKEN_B }}
           BALE_TOKEN_C: ${{ secrets.BALE_TOKEN_C }}
         run: |
+          set -e
+          save_lock="$RUNNER_TEMP/tg2bale-state-save.lock"
+
           (
             while sleep 120; do
-              bash scripts/state_save.sh || echo "::warning::periodic state save failed"
+              flock -x "$save_lock" bash scripts/state_save.sh \
+                || echo "::warning::Periodic state save failed"
             done
           ) &
           saver=$!
@@ -99,27 +106,30 @@ jobs:
             kill "$saver" 2>/dev/null || true
             wait "$saver" 2>/dev/null || true
           }
-          trap cleanup EXIT
 
-          echo "::notice::Starting relay cycle for $RUN_SECONDS seconds"
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+
+          echo "::notice::Starting relay for $RUN_SECONDS seconds"
           set +e
           python -m tg2bale_relay run --run-seconds "$RUN_SECONDS"
           relay_rc=$?
           set -e
 
           cleanup
-          trap - EXIT
-          echo "::notice::Relay process exited with code $relay_rc"
+          trap - EXIT INT TERM
+          echo "::notice::Relay exited with code $relay_rc"
           exit "$relay_rc"
 
-      # Skipped when restore/validation failed, so an empty DB can never overwrite good state.
-      - name: Save state
+      - name: Save final state
         id: save_state
         if: ${{ always() && steps.relay.conclusion != 'skipped' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
-        run: bash scripts/state_save.sh
+        run: |
+          flock -x "$RUNNER_TEMP/tg2bale-state-save.lock" bash scripts/state_save.sh
 
       - name: Queue next relay cycle
         if: ${{ !cancelled() && steps.save_state.conclusion == 'success' && steps.relay.conclusion != 'skipped' }}
@@ -135,4 +145,4 @@ jobs:
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/relay.yml/dispatches" \
             -d '{"ref":"main","inputs":{"run_seconds":"20400"}}'
-          echo "::notice::Next relay cycle successfully queued"
+          echo "::notice::Next relay cycle queued"
