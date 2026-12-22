@@ -194,7 +194,7 @@ class DeliveryEngine:
             # Scoped to this source message (crash protection), so a different message that
             # reuses the same file is still delivered. CONTENT_DEDUP=true restores global dedup.
             dedup_key = destination
-            if os.environ.get("CONTENT_DEDUP", "").lower() != "true":
+            if os.environ.get("CONTENT_DEDUP", "true").lower() != "true":
                 dedup_key = f"{destination}|{job.source}|{job.source_message_id}"
             if await self.db.get_media_hash(job.tenant_id, dedup_key, digest) is not None:
                 logger.info("duplicate content, skipping send", extra={"job_id": job.id})
