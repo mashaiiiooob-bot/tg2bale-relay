@@ -63,9 +63,9 @@ jobs:
           mkdir -p .tools/ffmpeg/bin
           if [ ! -x .tools/ffmpeg/bin/ffmpeg ] || [ ! -x .tools/ffmpeg/bin/ffprobe ]; then
             echo "Downloading static FFmpeg..."
-            curl -fL --retry 3 --connect-timeout 20 "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o /tmp/ffmpeg-static.tar.xz
+            curl -fL --retry 3 --connect-timeout 20 "https://github.com/binmgr/ffmpeg/releases/latest/download/ffmpeg-linux-amd64.tar.gz" -o /tmp/ffmpeg-static.tar.gz
             mkdir -p /tmp/ffmpeg-static
-            tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp/ffmpeg-static
+            file /tmp/ffmpeg-static.tar.gz && tar -xzf /tmp/ffmpeg-static.tar.gz -C /tmp/ffmpeg-static
             FF_BIN="$(find /tmp/ffmpeg-static -type f -name ffmpeg -print -quit)"
             test -n "$FF_BIN"
             FF_DIR="$(dirname "$FF_BIN")"
