@@ -82,12 +82,38 @@ class BaleControlBot:
                         continue
                     try:
                         await self._handle_update(update)
+                    except asyncio.CancelledError:
+                        raise
                     except PermanentError as exc:
                         logger.warning(
                             "Dropping permanently rejected control update %s: %s",
                             update_id, redact(str(exc))[:220],
                         )
-                    # Advance after success or an unrecoverable API 4xx response.
+                    except Exception as exc:
+                        # A bad callback/message must not block every later update.
+                        error_text = redact(str(exc))[:220]
+                        callback = update.get("callback_query") or {}
+                        message = update.get("message") or {}
+                        sender = callback.get("from") or message.get("from") or {}
+                        user_id = sender.get("id")
+                        logger.warning(
+                            "Control update %s failed; advancing offset to avoid a stuck queue: %s",
+                            update_id, error_text,
+                        )
+                        if self._is_admin(user_id):
+                            try:
+                                await self._send_private(
+                                    str(int(user_id)),
+                                    "⚠️ اجرای این عملیات ناموفق شد.\n"
+                                    f"علت: {error_text}\n"
+                                    "می‌توانی دوباره از /panel یا دستور مربوطه استفاده کنی.",
+                                )
+                            except Exception as notify_exc:
+                                logger.warning(
+                                    "Could not notify admin about failed control update: %s",
+                                    redact(str(notify_exc))[:160],
+                                )
+                    # Advance after every handled or rejected update.
                     await self.db.mark_control_update(update_id)
             except asyncio.CancelledError:
                 raise
@@ -389,21 +415,33 @@ class BaleControlBot:
         needs_private = data == "add" or data.startswith(("source:", "destination:"))
         if needs_private and not await self._private_chat(uid):
             if callback_id:
-                await self.client.answer_callback_query(
-                    str(callback_id), "ابتدا در گفت‌وگوی خصوصی بات /start را بزنید.", show_alert=True
+                await self._answer_callback_safely(
+                    str(callback_id),
+                    "ابتدا در گفت‌وگوی خصوصی بات /start را بزنید.",
+                    show_alert=True,
                 )
             return
-        if callback_id:
-            await self._answer_callback_safely(str(callback_id))
         if not is_private:
             configured = str(self.settings.bale_control_chat_id)
             actual = str(chat.get("id"))
             username = str(chat.get("username") or "").lstrip("@")
             if configured not in {actual, username, "@" + username}:
+                if callback_id:
+                    await self._answer_callback_safely(
+                        str(callback_id), "این دکمه مربوط به پنل مدیریت نیست.", show_alert=True
+                    )
                 return
             stored_id = await self.db.get_panel_message()
             if stored_id and str(message.get("message_id")) != stored_id:
+                if callback_id:
+                    await self._answer_callback_safely(
+                        str(callback_id),
+                        "این پنل قدیمی است؛ پنل جدید را با /panel باز کن.",
+                        show_alert=True,
+                    )
                 return
+        if callback_id:
+            await self._answer_callback_safely(str(callback_id))
         if data == "home" or data == "refresh":
             await self._render_panel("home")
             return
@@ -522,6 +560,11 @@ class BaleControlBot:
                     )
                     return
                 except Exception as exc:
+                    error_text = str(exc).lower()
+                    if "message is not modified" in error_text or "message_not_modified" in error_text:
+                        # Bale rejects no-op edits with 400; the existing panel is still valid.
+                        logger.debug("control panel is already up to date")
+                        return
                     logger.warning("could not edit control panel; recreating: %s", redact(str(exc))[:180])
             result = await self.client.send_message(
                 self.settings.bale_control_chat_id, text, reply_markup=markup
