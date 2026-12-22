@@ -557,7 +557,9 @@ class Database:
                 (json.dumps(data, ensure_ascii=False), time.time(), job_id),
             )
 
-    def requeue_failed(self, tenant_id: str | None = None) -> int:
+    def requeue_failed(
+        self, tenant_id: str | None = None, source: str | None = None
+    ) -> int:
         now = time.time()
         with self._tx() as c:
             sql = "UPDATE jobs SET status='pending', attempts=0, next_run_at=?, updated_at=? WHERE status='failed'"
@@ -565,6 +567,9 @@ class Database:
             if tenant_id:
                 sql += " AND tenant_id=?"
                 args += (tenant_id,)
+            if source:
+                sql += " AND source=?"
+                args += (source,)
             return c.execute(sql, args).rowcount
 
     def status_counts(self) -> dict[str, int]:

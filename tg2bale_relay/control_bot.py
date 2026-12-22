@@ -164,12 +164,13 @@ class BaleControlBot:
                 "برای راهنمای دستورات مدیریتی /help را بزنید.\\n"
             )
             return
-        if text == "/panel":
+        parts_text = text.split()
+        cmd = parts_text[0].split("@")[0].lower() if parts_text else ""
+        args = parts_text[1:] if parts_text else []
+        if cmd == "/panel":
             await self._render_panel("home")
             await self.client.send_message(chat_id, "پنل اصلی در کانال مدیریت به‌روزرسانی شد.")
             return
-        cmd = text.split()[0].split("@")[0].lower()
-        args = text.split()[1:]
         if cmd == "/help":
             await self.client.send_message(chat_id,
                 "🎛 دستورات مدیریت رله\\n"
@@ -179,7 +180,7 @@ class BaleControlBot:
                 "/pause ID و /resume ID — توقف/فعال‌سازی\\n"
                 "/pauseall و /resumeall — کنترل همه مسیرها\\n"
                 "/delete ID — بایگانی مسیر\\n/status — آمار\\n"
-                "/retry — تلاش مجدد ناموفق‌ها\\n/test ID — بررسی دسترسی مسیر\\n/whoami — شناسه مدیر\\n/cancel — لغو عملیات")
+                "/retry [ID] — تلاش مجدد ناموفق‌ها (همه یا یک مسیر)\\n/test ID — تست واقعی ارسال در مقصد\\n/whoami — شناسه مدیر\\n/cancel — لغو عملیات")
             return
         if cmd == "/routes":
             routes = await self.db.list_routes()
@@ -215,7 +216,18 @@ class BaleControlBot:
             await self.client.send_message(chat_id, "مقدار جدید را بفرست. برای لغو /cancel")
             return
         if cmd == "/edit":
-            await self.client.send_message(chat_id, "برای تغییر مبدأ: /source ID\\nبرای تغییر مقصد: /destination ID\\nبرای توقف/فعال‌سازی: /pause ID یا /resume ID")
+            if len(args) != 1:
+                await self.client.send_message(chat_id, "استفاده: /edit ROUTE_ID")
+                return
+            route = await self.db.get_route(args[0])
+            if not route:
+                await self.client.send_message(chat_id, "مسیر پیدا نشد.")
+                return
+            keyboard = {"inline_keyboard": [[
+                {"text": "✏️ تغییر مبدأ", "callback_data": f"edit_source:{args[0]}"},
+                {"text": "✏️ تغییر مقصد", "callback_data": f"edit_destination:{args[0]}"},
+            ]]}
+            await self.client.send_message(chat_id, f"ویرایش مسیر {args[0]}:", keyboard)
             return
         if cmd in {"/pause", "/resume"}:
             if len(args) != 1:
@@ -269,7 +281,19 @@ class BaleControlBot:
                 f"صف: {counts.get('pending',0)} | پردازش: {counts.get('processing',0)} | ناموفق: {counts.get('failed',0)}")
             return
         if cmd == "/retry":
-            count = await self.db.requeue_failed()
+            if len(args) > 1:
+                await self.client.send_message(chat_id, "استفاده: /retry یا /retry ROUTE_ID")
+                return
+            if args:
+                route = await self.db.get_route(args[0])
+                if not route:
+                    await self.client.send_message(chat_id, "مسیر پیدا نشد.")
+                    return
+                count = await self.db.requeue_failed(
+                    tenant_id=route["tenant_id"], source=route["source"]
+                )
+            else:
+                count = await self.db.requeue_failed()
             await self.client.send_message(chat_id, f"♻️ {count} مورد ناموفق برای تلاش مجدد در صف قرار گرفت.")
             return
         if cmd == "/whoami":
@@ -290,6 +314,10 @@ class BaleControlBot:
                     raise ValueError("تنظیمات Tenant پیدا نشد")
                 result = await runtime.bale.get_chat(route["destination_chat_id"])
                 info = result.get("result") or {}
+                await runtime.bale.send_message(
+                    route["destination_chat_id"],
+                    f"🔎 پیام آزمایشی رله | مسیر {args[0]}\\nاین پیام برای بررسی مجوز ارسال بات است."
+                )
                 destination_title = (
                     info.get("title") or info.get("username")
                     or route["destination_chat_id"]
@@ -299,7 +327,7 @@ class BaleControlBot:
                     f"✅ بررسی مسیر {args[0]} موفق بود.\\n"
                     f"📥 تلگرام: {source_title}\\n"
                     f"📤 بله: {destination_title}\\n"
-                    "این بررسی دسترسی مشاهده را می‌سنجد، نه مجوز ارسال قطعی."
+                    "✅ ارسال پیام آزمایشی هم موفق بود؛ پیام بالا در مقصد ثبت شده است."
                 )
             except Exception as exc:
                 await self.client.send_message(
@@ -307,7 +335,7 @@ class BaleControlBot:
                     f"❌ بررسی مسیر ناموفق بود: {redact(str(exc))[:220]}"
                 )
             return
-        if text == "/cancel":
+        if cmd == "/cancel":
             await self.db.clear_control_session(uid)
             await self.client.send_message(chat_id, "فرایند لغو شد.")
             return
@@ -412,7 +440,9 @@ class BaleControlBot:
         message = callback.get("message") or {}
         chat = message.get("chat") or {}
         is_private = chat.get("type") == "private"
-        needs_private = data == "add" or data.startswith(("source:", "destination:"))
+        needs_private = data == "add" or data.startswith((
+            "source:", "destination:", "edit_source:", "edit_destination:"
+        ))
         if needs_private and not await self._private_chat(uid):
             if callback_id:
                 await self._answer_callback_safely(
@@ -496,16 +526,28 @@ class BaleControlBot:
                 await self._render_panel("routes")
             return
         if len(parts) == 2 and parts[0] == "archive":
-            await self.db.archive_route(parts[1])
-            await self._render_panel("routes")
+            route = await self.db.get_route(parts[1])
+            if not route:
+                await self._send_private(uid, "مسیر پیدا نشد یا قبلاً بایگانی شده است.")
+                return
+            await self.db.save_control_session(
+                uid, "delete_confirm", {"route_id": parts[1]}
+            )
+            await self._send_private(
+                uid,
+                f"برای بایگانی مسیر {parts[1]} این دستور را بفرست:\\n"
+                f"/confirm_delete {parts[1]}\\nلغو: /cancel"
+            )
             return
-        if len(parts) == 2 and parts[0] in {"source", "destination"}:
+        if len(parts) == 2 and parts[0] in {
+            "source", "destination", "edit_source", "edit_destination"
+        }:
             route = await self.db.get_route(parts[1])
             if not route:
                 return
             if not await self._private_chat(uid):
                 return
-            stage = "edit_source" if parts[0] == "source" else "edit_destination"
+            stage = "edit_source" if parts[0] in {"source", "edit_source"} else "edit_destination"
             await self.db.save_control_session(uid, stage, {"route_id": parts[1]})
             prompt = "منبع جدید تلگرام را بفرست." if stage == "edit_source" else "مقصد جدید بله را بفرست."
             await self._send_private(uid, prompt + " برای لغو /cancel")
