@@ -74,7 +74,7 @@ class BaleControlBot:
         while not self._stop.is_set():
             try:
                 offset = await self.db.get_control_offset()
-                updates = await self.client.get_updates(offset=offset, timeout=20)
+                updates = await self.client.get_updates(offset=offset, timeout=5)
                 for update in updates:
                     update_id = int(update.get("update_id", -1))
                     if update_id < 0 or await self.db.is_control_update_processed(update_id):
@@ -85,9 +85,12 @@ class BaleControlBot:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("Bale control update loop error: %s", redact(str(exc))[:240])
+                error_text = redact(str(exc))[:240]
+                stale_query = "query is too old" in error_text.lower() or "query id is invalid" in error_text.lower()
+                logger.warning("Bale control update loop error (stale_query=%s): %s", stale_query, error_text)
+                delay = 15.0 if stale_query else 5.0
                 try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=3.0)
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
                 except asyncio.TimeoutError:
                     pass
 
