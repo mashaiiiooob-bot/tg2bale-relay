@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import logging
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -70,6 +71,7 @@ class BaleControlBot:
             self._task = None
 
     async def _poll_updates(self) -> None:
+        logging.info('CONTROL_DIAG: poller started')
         while not self._stop.is_set():
             try:
                 offset = await self.db.get_control_offset()
@@ -207,6 +209,7 @@ class BaleControlBot:
         return True
 
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
+        logging.info('CONTROL_DIAG: callback received data=%s', str(callback.get('data', ''))[:100])
         user = callback.get("from") or {}
         user_id = user.get("id")
         callback_id = callback.get("id")
