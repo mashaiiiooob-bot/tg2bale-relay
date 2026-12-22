@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import logging
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -132,6 +131,110 @@ class BaleControlBot:
         if text == "/panel":
             await self._render_panel("home")
             await self.client.send_message(chat_id, "پنل اصلی در کانال مدیریت به‌روزرسانی شد.")
+            return
+        cmd = text.split()[0].split("@")[0].lower()
+        args = text.split()[1:]
+        if cmd == "/help":
+            await self.client.send_message(chat_id,
+                "🎛 دستورات مدیریت رله\\n"
+                "/panel — پنل اصلی\\n/routes — فهرست مسیرها\\n"
+                "/add — افزودن مسیر\\n/source ID — تغییر مبدأ\\n"
+                "/destination ID — تغییر مقصد\\n/edit ID — راهنمای ویرایش\\n"
+                "/pause ID و /resume ID — توقف/فعال‌سازی\\n"
+                "/pauseall و /resumeall — کنترل همه مسیرها\\n"
+                "/delete ID — بایگانی مسیر\\n/status — آمار\\n"
+                "/retry — تلاش مجدد ناموفق‌ها\\n/cancel — لغو عملیات")
+            return
+        if cmd == "/routes":
+            routes = await self.db.list_routes()
+            if not routes:
+                await self.client.send_message(chat_id, "هنوز مسیری ثبت نشده است.")
+            else:
+                lines = ["📋 مسیرها"]
+                for r in routes:
+                    lines.append(f"ID: {r['route_id']} | {'فعال' if r['enabled'] else 'متوقف'}\\n"
+                                 f"📥 {r['source']}\\n📤 {r['destination_chat_id']}\\n🏷 {r['tenant_id']}")
+                await self.client.send_message(chat_id, "\\n\\n".join(lines)[:3900])
+            return
+        if cmd == "/add":
+            if len(self.tenants) == 1:
+                tenant_id = next(iter(self.tenants))
+                await self.db.save_control_session(uid, "source", {"tenant_id": tenant_id})
+                await self.client.send_message(chat_id, "مبدأ تلگرام را بفرست. برای لغو /cancel")
+            else:
+                rows = [[{"text": tid, "callback_data": f"tenant:{tid}"}] for tid in sorted(self.tenants)]
+                await self.db.save_control_session(uid, "tenant", {})
+                await self.client.send_message(chat_id, "Tenant را انتخاب کن:", {"inline_keyboard": rows})
+            return
+        if cmd in {"/source", "/destination"}:
+            if len(args) != 1:
+                await self.client.send_message(chat_id, f"استفاده: {cmd} ROUTE_ID")
+                return
+            route = await self.db.get_route(args[0])
+            if not route:
+                await self.client.send_message(chat_id, "مسیر پیدا نشد.")
+                return
+            stage = "edit_source" if cmd == "/source" else "edit_destination"
+            await self.db.save_control_session(uid, stage, {"route_id": args[0]})
+            await self.client.send_message(chat_id, "مقدار جدید را بفرست. برای لغو /cancel")
+            return
+        if cmd == "/edit":
+            await self.client.send_message(chat_id, "برای تغییر مبدأ: /source ID\\nبرای تغییر مقصد: /destination ID\\nبرای توقف/فعال‌سازی: /pause ID یا /resume ID")
+            return
+        if cmd in {"/pause", "/resume"}:
+            if len(args) != 1:
+                await self.client.send_message(chat_id, f"استفاده: {cmd} ROUTE_ID")
+                return
+            route = await self.db.get_route(args[0])
+            if not route:
+                await self.client.send_message(chat_id, "مسیر پیدا نشد.")
+                return
+            await self.db.set_route_enabled(args[0], cmd == "/resume")
+            await self.client.send_message(chat_id, "وضعیت مسیر تغییر کرد.")
+            await self._render_panel("routes")
+            return
+        if cmd in {"/pauseall", "/resumeall"}:
+            routes = await self.db.list_routes()
+            enabled = cmd == "/resumeall"
+            for r in routes:
+                await self.db.set_route_enabled(r["route_id"], enabled)
+            await self.client.send_message(chat_id, f"وضعیت {len(routes)} مسیر تغییر کرد.")
+            await self._render_panel("routes")
+            return
+        if cmd == "/delete":
+            if len(args) != 1:
+                await self.client.send_message(chat_id, "استفاده: /delete ROUTE_ID")
+                return
+            route = await self.db.get_route(args[0])
+            if not route:
+                await self.client.send_message(chat_id, "مسیر پیدا نشد.")
+                return
+            await self.db.save_control_session(uid, "delete_confirm", {"route_id": args[0]})
+            await self.client.send_message(chat_id, f"برای بایگانی مسیر {args[0]} پاسخ بده: /confirm_delete {args[0]}\\nلغو: /cancel")
+            return
+        if cmd == "/confirm_delete":
+            if len(args) != 1:
+                await self.client.send_message(chat_id, "شناسه مسیر را وارد کن.")
+                return
+            session = await self.db.get_control_session(uid)
+            if not session or session["stage"] != "delete_confirm" or session["payload"].get("route_id") != args[0]:
+                await self.client.send_message(chat_id, "تأیید معتبر نیست؛ ابتدا /delete ID بزن.")
+                return
+            await self.db.archive_route(args[0])
+            await self.db.clear_control_session(uid)
+            await self.client.send_message(chat_id, "مسیر بایگانی شد.")
+            await self._render_panel("routes")
+            return
+        if cmd == "/status":
+            routes = await self.db.list_routes()
+            counts = await self.db.status_counts()
+            await self.client.send_message(chat_id,
+                f"📊 وضعیت رله\\nمسیرها: {len(routes)} | فعال: {sum(bool(r['enabled']) for r in routes)}\\n"
+                f"صف: {counts.get('pending',0)} | پردازش: {counts.get('processing',0)} | ناموفق: {counts.get('failed',0)}")
+            return
+        if cmd == "/retry":
+            count = await self.db.requeue_failed()
+            await self.client.send_message(chat_id, f"♻️ {count} مورد ناموفق برای تلاش مجدد در صف قرار گرفت.")
             return
         if text == "/cancel":
             await self.db.clear_control_session(uid)
