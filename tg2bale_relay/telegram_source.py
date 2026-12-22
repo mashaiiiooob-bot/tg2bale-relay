@@ -20,6 +20,8 @@ from .logging_setup import register_secret
 from .models import JobKind, MediaSpec
 
 logger = logging.getLogger(__name__)
+_CHUNK = 512 * 1024  # largest MTProto GetFile request
+_PARALLEL_MIN = 8 * 1024 * 1024
 
 
 def _entity_key(source: str) -> int | str:
@@ -151,8 +153,42 @@ class TelegramSource:
     async def download(self, message: Any, target: Path) -> Path:
         partial = target.with_name(target.name + ".part")
         partial.unlink(missing_ok=True)
-        path = await self.client.download_media(message, file=str(partial))
+        document = getattr(message, "document", None)
+        size = getattr(document, "size", 0) or 0
+        if self.settings.download_connections > 1 and size >= _PARALLEL_MIN:
+            path = await self._download_parallel(message, partial, size)
+        else:
+            path = await self.client.download_media(message, file=str(partial))
         if not path:
             raise TransientError("telegram returned no media")
         Path(path).replace(target)
+        return target
+
+    async def _download_parallel(self, message: Any, target: Path, size: int) -> Path:
+        """Keep several GetFile requests in flight, one per contiguous file segment."""
+        chunks = (size + _CHUNK - 1) // _CHUNK
+        per_task = -(-chunks // self.settings.download_connections)
+
+        with target.open("wb") as fh:
+            async def fetch(first: int) -> None:
+                position = first * _CHUNK
+                async for chunk in self.client.iter_download(
+                    message.media, offset=position, limit=min(per_task, chunks - first),
+                    request_size=_CHUNK, file_size=size,
+                ):
+                    # no await between seek and write, so tasks cannot interleave here
+                    fh.seek(position)
+                    fh.write(chunk)
+                    position += len(chunk)
+                expected = min((first + per_task) * _CHUNK, size)
+                if position != expected:
+                    raise TransientError(f"incomplete download segment ({position} != {expected})")
+
+            tasks = [asyncio.create_task(fetch(i)) for i in range(0, chunks, per_task)]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         return target

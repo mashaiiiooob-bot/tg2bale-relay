@@ -8,7 +8,7 @@ on:
     inputs:
       run_seconds:
         description: "Seconds to poll before draining and exiting"
-        default: "1500"
+        default: "1800"
 
 permissions:
   contents: write                  # only to push the encrypted `state` branch
@@ -25,10 +25,12 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
       DATA_DIR: ${{ github.workspace }}/data
-      RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '1500' }}
+      RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '1800' }}
       DRAIN_SECONDS: ${{ vars.DRAIN_SECONDS || '300' }}
       LOG_JSON: "true"
-      WORKERS: ${{ vars.WORKERS || '2' }}
+      WORKERS: ${{ vars.WORKERS || '4' }}
+      DOWNLOAD_CONNECTIONS: ${{ vars.DOWNLOAD_CONNECTIONS || '8' }}
+      POLL_INTERVAL: ${{ vars.POLL_INTERVAL || '3' }}
       VIDEO_SPLIT_MODE: ${{ vars.VIDEO_SPLIT_MODE || 'auto' }}
       PART_LABEL: ${{ vars.PART_LABEL || 'Part {i}/{n}' }}
       MAX_MESSAGE_AGE_HOURS: ${{ vars.MAX_MESSAGE_AGE_HOURS || '48' }}

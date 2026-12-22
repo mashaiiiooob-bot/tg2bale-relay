@@ -66,6 +66,7 @@ class Settings:
     log_level: str
     log_json: bool
     workers: int
+    download_connections: int
     poll_interval: float
     run_seconds: int
     drain_seconds: int
@@ -127,8 +128,9 @@ class Settings:
             tenants_json=env.get("TENANTS_JSON") or "",
             log_level=(env.get("LOG_LEVEL") or "INFO").upper(),
             log_json=_bool(env, "LOG_JSON", False),
-            workers=_int(env, "WORKERS", 2, 1),
-            poll_interval=_float(env, "POLL_INTERVAL", 20.0, 1.0),
+            workers=_int(env, "WORKERS", 4, 1),
+            download_connections=min(_int(env, "DOWNLOAD_CONNECTIONS", 8, 1), 16),
+            poll_interval=_float(env, "POLL_INTERVAL", 3.0, 1.0),
             run_seconds=_int(env, "RUN_SECONDS", 0, 0),
             drain_seconds=_int(env, "DRAIN_SECONDS", 300, 0),
             max_attempts=_int(env, "MAX_ATTEMPTS", 8, 1),

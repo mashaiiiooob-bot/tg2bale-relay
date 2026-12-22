@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,14 @@ class BaleClient:
     def __init__(self, config: BaleConfig) -> None:
         self.config = config
         register_secret(config.token)
+        self._local = threading.local()
+
+    def _session(self) -> requests.Session:
+        """One keep-alive session per worker thread (skips a TLS handshake per request)."""
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._local.session = requests.Session()
+        return session
 
     def _url(self, method: str) -> str:
         return f"{self.config.base_url}/bot{self.config.token}/{method}"
@@ -55,12 +64,12 @@ class BaleClient:
         try:
             if file_path is not None and field:
                 with file_path.open("rb") as fh:
-                    resp = requests.post(
+                    resp = self._session().post(
                         self._url(method), data=data, timeout=timeout,
                         files={field: (file_path.name, fh, mime or "application/octet-stream")},
                     )
             else:
-                resp = requests.post(self._url(method), json=data, timeout=timeout)
+                resp = self._session().post(self._url(method), json=data, timeout=timeout)
         except requests.exceptions.ConnectTimeout as exc:
             raise TransientError(f"bale connect timeout: {redact(str(exc))[:200]}") from None
         except requests.exceptions.RequestException as exc:

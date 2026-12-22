@@ -80,7 +80,7 @@ class WorkerPool:
             if job is None:
                 if self._stopping.is_set():
                     return
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.2)
                 continue
             await self._run(job)
 
