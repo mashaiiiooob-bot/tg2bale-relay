@@ -692,7 +692,8 @@ class Database:
         cutoff = time.time() - retention_days * 86400
         with self._tx() as c:
             n = c.execute(
-                "DELETE FROM jobs WHERE status IN ('done','failed') AND updated_at < ?", (cutoff,)
+                # failed jobs are undelivered messages: keep them so /retry can still send them
+                "DELETE FROM jobs WHERE status='done' AND updated_at < ?", (cutoff,)
             ).rowcount
             c.execute("DELETE FROM media_hashes WHERE created_at < ?", (time.time() - 90 * 86400,))
         return n

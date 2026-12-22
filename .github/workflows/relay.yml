@@ -37,8 +37,9 @@ jobs:
       STATUS_INTERVAL: ${{ vars.STATUS_INTERVAL || '5' }}
       VIDEO_SPLIT_MODE: ${{ vars.VIDEO_SPLIT_MODE || 'auto' }}
       PART_LABEL: ${{ vars.PART_LABEL || 'Part {i}/{n}' }}
-      MAX_MESSAGE_AGE_HOURS: ${{ vars.MAX_MESSAGE_AGE_HOURS || '48' }}
+      MAX_MESSAGE_AGE_HOURS: ${{ vars.MAX_MESSAGE_AGE_HOURS || '0' }}
       AMBIGUOUS_POLICY: ${{ vars.AMBIGUOUS_POLICY || 'resend' }}
+      CONTENT_DEDUP: ${{ vars.CONTENT_DEDUP || 'false' }}
 
     steps:
       - uses: actions/checkout@v4

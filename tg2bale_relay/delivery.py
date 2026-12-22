@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -190,7 +191,12 @@ class DeliveryEngine:
         inline_caption = caption if len(caption) <= CAPTION_LIMIT else ""
         if not job.payload.get("media_sent"):
             digest = await asyncio.to_thread(sha256_file, path)
-            if await self.db.get_media_hash(job.tenant_id, destination, digest) is not None:
+            # Scoped to this source message (crash protection), so a different message that
+            # reuses the same file is still delivered. CONTENT_DEDUP=true restores global dedup.
+            dedup_key = destination
+            if os.environ.get("CONTENT_DEDUP", "").lower() != "true":
+                dedup_key = f"{destination}|{job.source}|{job.source_message_id}"
+            if await self.db.get_media_hash(job.tenant_id, dedup_key, digest) is not None:
                 logger.info("duplicate content, skipping send", extra={"job_id": job.id})
                 self.status.stage(job.id, "♻️ فایل تکراری")
                 job.payload["duplicate"] = True
@@ -204,7 +210,7 @@ class DeliveryEngine:
                     inline_caption, caption = "", caption
                 else:
                     raise
-            await self.db.store_media_hash(job.tenant_id, destination, digest, extract_message_id(result))
+            await self.db.store_media_hash(job.tenant_id, dedup_key, digest, extract_message_id(result))
             await self.db.update_payload(job.id, {"media_sent": True})
         if caption and not inline_caption:
             for index, chunk in enumerate(split_text(caption)):

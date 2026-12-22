@@ -10,6 +10,7 @@ from .bale import BaleClient, extract_message_id
 from .config import BaleConfig, Settings, TenantConfig, normalize_source
 from .db import AsyncDB
 from .errors import PermanentError
+from .ingest import format_report, report
 from .logging_setup import redact
 
 logger = logging.getLogger(__name__)
@@ -272,6 +273,11 @@ class BaleControlBot:
             await self.db.clear_control_session(uid)
             await self.client.send_message(chat_id, "مسیر بایگانی شد.")
             await self._render_panel("routes")
+            return
+        if cmd == "/sources":
+            text = format_report(await asyncio.to_thread(report, self.db._db))
+            for start in range(0, len(text), 3900):
+                await self.client.send_message(chat_id, text[start:start + 3900])
             return
         if cmd == "/status":
             routes = await self.db.list_routes()

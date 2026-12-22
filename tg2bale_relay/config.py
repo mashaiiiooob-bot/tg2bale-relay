@@ -165,7 +165,7 @@ class Settings:
             job_retention_days=_int(env, "JOB_RETENTION_DAYS", 14, 1),
             health_host=env.get("HEALTH_HOST") or "127.0.0.1",
             health_port=_int(env, "HEALTH_PORT", 0, 0),
-            max_message_age_hours=_int(env, "MAX_MESSAGE_AGE_HOURS", 48, 0),
+            max_message_age_hours=_int(env, "MAX_MESSAGE_AGE_HOURS", 0, 0),
             backfill_limit=_int(env, "BACKFILL_LIMIT", 0, 0),
             max_download_bytes=_int(env, "MAX_DOWNLOAD_BYTES", 2048 * MiB, MiB),
             ambiguous_policy=_choice(env, "AMBIGUOUS_POLICY", "resend", {"resend", "skip"}),

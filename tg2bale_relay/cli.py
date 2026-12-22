@@ -16,6 +16,7 @@ from .bale import BaleClient
 from .config import Settings, load_tenants
 from .db import Database
 from .errors import ConfigError, RelayError
+from .ingest import report as source_report
 from .logging_setup import configure_logging, register_secret
 from .video_split import probe_video
 
@@ -88,7 +89,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "FROM jobs WHERE status='failed' ORDER BY id DESC LIMIT 10"
         )
         print(json.dumps({"jobs": db.status_counts(), "recent_failed": [dict(r) for r in failed],
-                          "integrity": db.integrity_check()}, indent=2))
+                          "sources": source_report(db), "integrity": db.integrity_check()}, indent=2))
     finally:
         db.close()
     return 0

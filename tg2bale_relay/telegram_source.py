@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from pathlib import Path
 from typing import Any
 
 from .config import Settings, TenantConfig, normalize_source
 from .db import AsyncDB
 from .errors import ConfigError, TransientError
+from .ingest import Ingestor
 from .logging_setup import register_secret
 from .models import JobKind, MediaSpec
 from .status import download_progress
@@ -70,6 +70,8 @@ class TelegramSource:
         self._tenant_by_id = {tenant.id: tenant for tenant in tenants}
         self.client: Any = None
         self._entities: dict[str, Any] = {}
+        self._ingestor: Ingestor | None = None
+        self._dialogs_at = 0.0
         register_secret(settings.tg_session)
         register_secret(settings.tg_api_hash)
 
@@ -89,39 +91,32 @@ class TelegramSource:
             raise ConfigError("TG_SESSION is not authorized; regenerate it with 'generate-session'")
 
     async def stop(self) -> None:
+        if self._ingestor is not None:
+            await self._ingestor.close()
         if self.client is not None:
             await self.client.disconnect()
 
     async def _entity(self, source: str) -> Any:
         if source not in self._entities:
-            self._entities[source] = await self.client.get_entity(_entity_key(source))
+            key = _entity_key(source)
+            try:
+                entity = await self.client.get_entity(key)
+            except ValueError:
+                # A StringSession has no entity cache: numeric IDs (private chats) need the dialog list.
+                now = asyncio.get_running_loop().time()
+                if not isinstance(key, int) or (self._dialogs_at and now - self._dialogs_at < 600):
+                    raise
+                await self.client.get_dialogs()
+                self._dialogs_at = now
+                entity = await self.client.get_entity(key)
+            self._entities[source] = entity
         return self._entities[source]
 
     async def poll_once(self) -> int:
-        """Poll the current enabled route snapshot; route edits are live."""
-        total = 0
-        routes = await self.db.active_routes()
-        for route in routes:
-            tenant = self._tenant_by_id.get(str(route["tenant_id"]))
-            if tenant is None:
-                logger.error("route %s references unknown tenant %s", route["route_id"], route["tenant_id"])
-                continue
-            source = str(route["source"])
-            try:
-                total += await self._poll_source(
-                    tenant, source, route_id=str(route["route_id"]),
-                    destination_chat_id=str(route["destination_chat_id"]),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                wait = getattr(exc, "seconds", None)  # telethon FloodWaitError
-                if isinstance(wait, int) and 0 < wait <= 300:
-                    logger.warning("telegram flood wait %ss", wait)
-                    await asyncio.sleep(wait)
-                else:
-                    logger.error("poll failed for %s/%s: %s: %s", tenant.id, source, type(exc).__name__, exc)
-        return total
+        """Poll every enabled route independently; returns the number of jobs added."""
+        if self._ingestor is None:
+            self._ingestor = Ingestor(self, classify_message)
+        return await self._ingestor.poll_once()
 
     async def validate_source(self, value: str) -> tuple[str, str]:
         """Resolve a source with the existing authenticated Telethon session."""
@@ -129,42 +124,6 @@ class TelegramSource:
         entity = await self._entity(source)
         title = getattr(entity, "title", None) or getattr(entity, "username", None) or source
         return source, str(title)
-
-    async def _poll_source(
-        self, tenant: TenantConfig, source: str, *, route_id: str | None = None,
-        destination_chat_id: str | None = None,
-    ) -> int:
-        entity = await self._entity(source)
-        cursor = await self.db.get_cursor(tenant.id, source)
-        if cursor is None:
-            latest = await self.client.get_messages(entity, limit=1)
-            top = latest[0].id if latest else 0
-            cursor = max(0, top - self.settings.backfill_limit)
-            await self.db.set_cursor(tenant.id, source, cursor)
-            logger.info("initialised cursor for %s/%s at %d", tenant.id, source, cursor)
-            if self.settings.backfill_limit == 0:
-                return 0
-        items: list[dict[str, Any]] = []
-        newest = cursor
-        max_age = self.settings.max_message_age_hours * 3600
-        async for msg in self.client.iter_messages(entity, min_id=cursor, reverse=True, limit=200):
-            newest = max(newest, msg.id)
-            if max_age and msg.date is not None and time.time() - msg.date.timestamp() > max_age:
-                continue
-            classified = classify_message(msg)
-            if classified is None:
-                continue
-            kind, payload = classified
-            items.append({"source_message_id": msg.id, "kind": kind.value, "payload": payload})
-        if newest == cursor and not items:
-            return 0
-        inserted = await self.db.enqueue_batch(
-            tenant.id, source, items, newest, self.settings.max_attempts,
-            route_id=route_id, destination_chat_id=destination_chat_id,
-        )
-        if inserted:
-            logger.info("enqueued %d job(s) from %s/%s (cursor %d -> %d)", inserted, tenant.id, source, cursor, newest)
-        return inserted
 
     # ---- MediaFetcher protocol ----------------------------------------
     async def fetch_message(self, tenant: TenantConfig, source: str, message_id: int) -> Any | None:

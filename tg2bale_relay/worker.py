@@ -76,13 +76,17 @@ class WorkerPool:
 
     async def _worker(self, index: int) -> None:
         while True:
-            job = await self.db.claim_job(self.owner, self.lease_seconds)
-            if job is None:
-                if self._stopping.is_set():
-                    return
-                await asyncio.sleep(0.2)
-                continue
-            await self._run(job)
+            try:
+                job = await self.db.claim_job(self.owner, self.lease_seconds)
+                if job is None:
+                    if self._stopping.is_set():
+                        return
+                    await asyncio.sleep(0.2)
+                    continue
+                await self._run(job)
+            except Exception:  # e.g. SQLite busy/full: a dead worker would stall the queue
+                logger.exception("worker loop error; continuing")
+                await asyncio.sleep(2)
 
     async def _run(self, job: Job) -> None:
         extra = {"job_id": job.id, "tenant_id": job.tenant_id}
