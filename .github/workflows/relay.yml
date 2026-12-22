@@ -50,21 +50,58 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: .tools/ffmpeg
+          key: ubuntu-24.04-ffmpeg-static-v1
+
       - name: Install FFmpeg
         timeout-minutes: 5
         run: |
-          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
-              echo "FFmpeg already available on runner."
+          set -e
+          mkdir -p .tools/ffmpeg/bin
+          if [ ! -x .tools/ffmpeg/bin/ffmpeg ] || [ ! -x .tools/ffmpeg/bin/ffprobe ]; then
+            echo "Downloading static FFmpeg..."
+            curl -fL --retry 3 --connect-timeout 20 "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o /tmp/ffmpeg-static.tar.xz
+            mkdir -p /tmp/ffmpeg-static
+            tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp/ffmpeg-static
+            FF_DIR="$(find /tmp/ffmpeg-static -type f -name ffmpeg -printf '%h\\n' | head -n 1)"
+            test -n "$FF_DIR"
+            test -x "$FF_DIR/ffprobe"
+            cp "$FF_DIR/ffmpeg" .tools/ffmpeg/bin/
+            cp "$FF_DIR/ffprobe" .tools/ffmpeg/bin/
+            chmod +x .tools/ffmpeg/bin/*
           else
-              echo "Installing FFmpeg with a 4-minute overall timeout..."
-              timeout 240s bash -c 'sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg' || {
-                  echo "::error::FFmpeg installation failed or timed out after 4 minutes."
-                  exit 1
-              }
+            echo "FFmpeg restored from cache."
           fi
-          command -v ffmpeg
-          command -v ffprobe
-          ffmpeg -version | head -n1
+          echo "$PWD/.tools/ffmpeg/bin" >> "$GITHUB_PATH"
+          .tools/ffmpeg/bin/ffmpeg -version | head -n 1
+          .tools/ffmpeg/bin/ffprobe -version | head -n 1
+
+      - name: Install FFmpeg
+        timeout-minutes: 5
+        run: |
+          set -e
+          mkdir -p .tools/ffmpeg/bin
+          if [ ! -x .tools/ffmpeg/bin/ffmpeg ] || [ ! -x .tools/ffmpeg/bin/ffprobe ]; then
+              echo "Downloading static FFmpeg..."
+              curl -fL --retry 3 --connect-timeout 20                 https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz                 -o /tmp/ffmpeg-static.tar.xz
+              mkdir -p /tmp/ffmpeg-static
+              tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp/ffmpeg-static
+              FF_DIR="$(find /tmp/ffmpeg-static -type f -name ffmpeg -printf '%h
+' | head -n 1)"
+              test -n "$FF_DIR"
+              test -x "$FF_DIR/ffprobe"
+              cp "$FF_DIR/ffmpeg" .tools/ffmpeg/bin/
+              cp "$FF_DIR/ffprobe" .tools/ffmpeg/bin/
+              chmod +x .tools/ffmpeg/bin/*
+          else
+              echo "FFmpeg restored from cache."
+          fi
+          echo "$PWD/.tools/ffmpeg/bin" >> "$GITHUB_PATH"
+          .tools/ffmpeg/bin/ffmpeg -version | head -n 1
+          .tools/ffmpeg/bin/ffprobe -version | head -n 1
 
       - name: Install dependencies
         run: pip install -r requirements.txt
