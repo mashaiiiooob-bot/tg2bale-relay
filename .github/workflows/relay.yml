@@ -79,30 +79,6 @@ jobs:
           .tools/ffmpeg/bin/ffmpeg -version | head -n 1
           .tools/ffmpeg/bin/ffprobe -version | head -n 1
 
-      - name: Install FFmpeg
-        timeout-minutes: 5
-        run: |
-          set -e
-          mkdir -p .tools/ffmpeg/bin
-          if [ ! -x .tools/ffmpeg/bin/ffmpeg ] || [ ! -x .tools/ffmpeg/bin/ffprobe ]; then
-              echo "Downloading static FFmpeg..."
-              curl -fL --retry 3 --connect-timeout 20                 https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz                 -o /tmp/ffmpeg-static.tar.xz
-              mkdir -p /tmp/ffmpeg-static
-              tar -xJf /tmp/ffmpeg-static.tar.xz -C /tmp/ffmpeg-static
-              FF_DIR="$(find /tmp/ffmpeg-static -type f -name ffmpeg -printf '%h
-' | head -n 1)"
-              test -n "$FF_DIR"
-              test -x "$FF_DIR/ffprobe"
-              cp "$FF_DIR/ffmpeg" .tools/ffmpeg/bin/
-              cp "$FF_DIR/ffprobe" .tools/ffmpeg/bin/
-              chmod +x .tools/ffmpeg/bin/*
-          else
-              echo "FFmpeg restored from cache."
-          fi
-          echo "$PWD/.tools/ffmpeg/bin" >> "$GITHUB_PATH"
-          .tools/ffmpeg/bin/ffmpeg -version | head -n 1
-          .tools/ffmpeg/bin/ffprobe -version | head -n 1
-
       - name: Install dependencies
         run: pip install -r requirements.txt
 
