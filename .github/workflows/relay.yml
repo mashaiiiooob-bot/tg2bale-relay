@@ -3,12 +3,12 @@ name: relay
 # Bounded, scheduled relay runs. NOT a 24/7 service: see README "What GitHub Actions can and cannot do".
 on:
   schedule:
-    - cron: "*/30 * * * *"        # GitHub may delay or skip scheduled runs
+    - cron: "*/5 * * * *"        # GitHub may delay or skip scheduled runs
   workflow_dispatch:
     inputs:
       run_seconds:
         description: "Seconds to poll before draining and exiting"
-        default: "1800"
+        default: "2400"
 
 permissions:
   contents: write                  # only to push the encrypted `state` branch
@@ -25,7 +25,7 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
       DATA_DIR: ${{ github.workspace }}/data
-      RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '1800' }}
+      RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '2400' }}
       DRAIN_SECONDS: ${{ vars.DRAIN_SECONDS || '300' }}
       LOG_JSON: "true"
       WORKERS: ${{ vars.WORKERS || '4' }}
@@ -89,10 +89,21 @@ jobs:
         run: |
           ( while sleep 120; do bash scripts/state_save.sh || echo "::warning::periodic state save failed"; done ) &
           saver=$!
-          code=0
-          python -m tg2bale_relay run --run-seconds "$RUN_SECONDS" || code=$?
+          set -u
+          deadline=$((SECONDS + RUN_SECONDS))
+          trap 'kill "$saver" 2>/dev/null || true' EXIT INT TERM
+          while (( SECONDS < deadline )); do
+            remaining=$((deadline - SECONDS))
+            slice=$((remaining < 600 ? remaining : 600))
+            echo "::notice::Starting relay supervisor slice ($slice sec)"
+            code=0
+            timeout --signal=INT --kill-after=20s "${slice}s" python -m tg2bale_relay run --run-seconds 0 || code=$?
+            echo "::warning::Relay exited (code=$code); recovering and restarting in 5 seconds"
+            sleep 5
+          done
           kill "$saver" 2>/dev/null || true
-          exit "$code"
+          wait "$saver" 2>/dev/null || true
+          echo "::notice::Supervised cycle finished; saving state"
 
       # Skipped when restore/validation failed, so an empty DB can never overwrite good state.
       - name: Save state
