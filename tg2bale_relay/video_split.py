@@ -313,7 +313,7 @@ def plan_attempts(
             plan.append(item)
 
     if mode in ("auto", "copy") and copy_ok:
-        factors = (1.08, 1.35) if mode == "auto" else (1.08, 1.25, 1.5, 2.0, 3.0)
+        factors = (1.08,) if mode == "auto" else (1.08, 1.25, 1.5, 2.0, 3.0)
         for factor in factors:
             add("copy", factor)
 
