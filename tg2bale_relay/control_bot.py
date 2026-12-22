@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from .bale import BaleClient, extract_message_id
 from .config import BaleConfig, Settings, TenantConfig, normalize_source
 from .db import AsyncDB
+from .errors import PermanentError
 from .logging_setup import redact
 
 logger = logging.getLogger(__name__)
@@ -79,8 +80,14 @@ class BaleControlBot:
                     update_id = int(update.get("update_id", -1))
                     if update_id < 0 or await self.db.is_control_update_processed(update_id):
                         continue
-                    await self._handle_update(update)
-                    # Offset is advanced only after the update has been handled.
+                    try:
+                        await self._handle_update(update)
+                    except PermanentError as exc:
+                        logger.warning(
+                            "Dropping permanently rejected control update %s: %s",
+                            update_id, redact(str(exc))[:220],
+                        )
+                    # Advance after success or an unrecoverable API 4xx response.
                     await self.db.mark_control_update(update_id)
             except asyncio.CancelledError:
                 raise
@@ -128,7 +135,7 @@ class BaleControlBot:
                 chat_id,
                 "✅ دسترسی مدیر تأیید شد.\n"
                 f"شناسه کاربری شما: `{uid}`\n\n"
-                "مدیریت مسیرها از پیام پنل در کانال مدیریت انجام می‌شود.",
+                "برای راهنمای دستورات مدیریتی /help را بزنید.\\n"
             )
             return
         if text == "/panel":
@@ -146,7 +153,7 @@ class BaleControlBot:
                 "/pause ID و /resume ID — توقف/فعال‌سازی\\n"
                 "/pauseall و /resumeall — کنترل همه مسیرها\\n"
                 "/delete ID — بایگانی مسیر\\n/status — آمار\\n"
-                "/retry — تلاش مجدد ناموفق‌ها\\n/cancel — لغو عملیات")
+                "/retry — تلاش مجدد ناموفق‌ها\\n/test ID — بررسی دسترسی مسیر\\n/whoami — شناسه مدیر\\n/cancel — لغو عملیات")
             return
         if cmd == "/routes":
             routes = await self.db.list_routes()
@@ -239,6 +246,41 @@ class BaleControlBot:
             count = await self.db.requeue_failed()
             await self.client.send_message(chat_id, f"♻️ {count} مورد ناموفق برای تلاش مجدد در صف قرار گرفت.")
             return
+        if cmd == "/whoami":
+            await self.client.send_message(chat_id, f"شناسه مدیر: {uid}")
+            return
+        if cmd == "/test":
+            if len(args) != 1:
+                await self.client.send_message(chat_id, "استفاده: /test ROUTE_ID")
+                return
+            route = await self.db.get_route(args[0])
+            if not route:
+                await self.client.send_message(chat_id, "مسیر پیدا نشد.")
+                return
+            try:
+                _source, source_title = await self.source.validate_source(route["source"])
+                runtime = self.runtimes.get(str(route["tenant_id"]))
+                if runtime is None:
+                    raise ValueError("تنظیمات Tenant پیدا نشد")
+                result = await runtime.bale.get_chat(route["destination_chat_id"])
+                info = result.get("result") or {}
+                destination_title = (
+                    info.get("title") or info.get("username")
+                    or route["destination_chat_id"]
+                )
+                await self.client.send_message(
+                    chat_id,
+                    f"✅ بررسی مسیر {args[0]} موفق بود.\\n"
+                    f"📥 تلگرام: {source_title}\\n"
+                    f"📤 بله: {destination_title}\\n"
+                    "این بررسی دسترسی مشاهده را می‌سنجد، نه مجوز ارسال قطعی."
+                )
+            except Exception as exc:
+                await self.client.send_message(
+                    chat_id,
+                    f"❌ بررسی مسیر ناموفق بود: {redact(str(exc))[:220]}"
+                )
+            return
         if text == "/cancel":
             await self.db.clear_control_session(uid)
             await self.client.send_message(chat_id, "فرایند لغو شد.")
@@ -314,6 +356,20 @@ class BaleControlBot:
         await self.client.send_message(chat_id, text, reply_markup=reply_markup)
         return True
 
+    async def _answer_callback_safely(
+        self, callback_id: str, text: str | None = None,
+        show_alert: bool = False
+    ) -> None:
+        try:
+            await self.client.answer_callback_query(
+                callback_id, text=text, show_alert=show_alert
+            )
+        except Exception as exc:
+            logger.warning(
+                "Callback acknowledgement failed; continuing action: %s",
+                redact(str(exc))[:200],
+            )
+
     async def _handle_callback(self, callback: dict[str, Any]) -> None:
         logging.info('CONTROL_DIAG: callback received data=%s', str(callback.get('data', ''))[:100])
         user = callback.get("from") or {}
@@ -321,7 +377,9 @@ class BaleControlBot:
         callback_id = callback.get("id")
         if not self._is_admin(user_id):
             if callback_id:
-                await self.client.answer_callback_query(str(callback_id), "اجازه دسترسی ندارید.", show_alert=True)
+                await self._answer_callback_safely(
+                    str(callback_id), "اجازه دسترسی ندارید.", show_alert=True
+                )
             return
         uid = str(int(user_id))
         data = str(callback.get("data") or "")
@@ -336,7 +394,7 @@ class BaleControlBot:
                 )
             return
         if callback_id:
-            await self.client.answer_callback_query(str(callback_id))
+            await self._answer_callback_safely(str(callback_id))
         if not is_private:
             configured = str(self.settings.bale_control_chat_id)
             actual = str(chat.get("id"))

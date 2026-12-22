@@ -95,7 +95,7 @@ class BaleClient:
         if resp.status_code == 413 or "too large" in low or "too big" in low:
             raise MediaTooLargeError(f"bale rejected size: {description}")
         if resp.status_code >= 400 or not body.get("ok", False):
-            raise PermanentError(f"bale error {resp.status_code}: {description}")
+            raise PermanentError(f"bale error {method} {resp.status_code}: {description}")
         return body
 
     async def send_message(self, chat_id: str, text: str,
