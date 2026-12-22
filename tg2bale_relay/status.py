@@ -107,3 +107,72 @@ class StatusReporter:
             entry.sent_text = text
         except Exception as exc:
             logger.warning("status update failed: %s", redact(str(exc))[:200])
+
+
+class WorkflowStatus:
+    """One service status message, periodically edited in place."""
+
+    def __init__(self, client: Any, chat_id: str, interval: float, counts_provider: Any):
+        self.client = client
+        self.chat_id = chat_id
+        self.interval = max(3.0, interval)
+        self.counts_provider = counts_provider
+        self.started = time.monotonic()
+        self.message_id: str | None = None
+        self.state = "🟢 سرویس فعال است"
+        self.sources = 0
+        self.task: asyncio.Task | None = None
+        self.closed = False
+        self.lock = asyncio.Lock()
+
+    def start(self, sources: int) -> None:
+        self.sources = sources
+        self.task = asyncio.create_task(self._tick())
+
+    async def close(self, state: str = "⏹ سرویس متوقف شد") -> None:
+        self.state = state
+        self.closed = True
+        if self.task:
+            self.task.cancel()
+            try:
+                await self.task
+            except asyncio.CancelledError:
+                pass
+        async with self.lock:
+            await self._publish()
+
+    async def _tick(self) -> None:
+        try:
+            while not self.closed:
+                async with self.lock:
+                    await self._publish()
+                await asyncio.sleep(self.interval)
+        except asyncio.CancelledError:
+            raise
+
+    async def _publish(self) -> None:
+        try:
+            counts = await self.counts_provider()
+            elapsed = int(time.monotonic() - self.started)
+            lines = [
+                "📡 وضعیت زنده رله تلگرام به بله",
+                "",
+                self.state,
+                f"📥 تعداد منابع: {self.sources}",
+                f"⏱ مدت فعالیت: {elapsed} ثانیه",
+                "",
+                "📊 وضعیت پردازش‌ها:",
+            ]
+            if isinstance(counts, dict):
+                lines.extend(f"• {key}: {value}" for key, value in counts.items())
+            else:
+                lines.append(str(counts))
+            text = "\n".join(lines)
+            if self.message_id is None:
+                self.message_id = extract_message_id(
+                    await self.client.send_message(self.chat_id, text)
+                )
+            else:
+                await self.client.edit_message(self.chat_id, self.message_id, text)
+        except Exception as exc:
+            logger.warning("workflow status update failed: %s", redact(str(exc))[:200])
