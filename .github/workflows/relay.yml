@@ -3,15 +3,16 @@ name: relay
 # Bounded, scheduled relay runs. NOT a 24/7 service: see README "What GitHub Actions can and cannot do".
 on:
   schedule:
-    - cron: "*/5 * * * *"        # GitHub may delay or skip scheduled runs
+    - cron: "17 */6 * * *"        # GitHub may delay or skip scheduled runs
   workflow_dispatch:
     inputs:
       run_seconds:
         description: "Seconds to poll before draining and exiting"
-        default: "2400"
+        default: "20400"
 
 permissions:
-  contents: write                  # only to push the encrypted `state` branch
+  contents: write                  # encrypted state branch
+  actions: write                   # dispatch the next workflow cycle
 
 concurrency:
   group: tg2bale-relay             # one run at a time: never two writers on the state
@@ -21,11 +22,11 @@ jobs:
   relay:
     if: ${{ vars.RELAY_ENABLED != 'false' }}   # set repository variable RELAY_ENABLED=false to pause
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 360
     env:
       PYTHONUNBUFFERED: "1"
       DATA_DIR: ${{ github.workspace }}/data
-      RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '2400' }}
+      RUN_SECONDS: ${{ inputs.run_seconds || '20400' }}
       DRAIN_SECONDS: ${{ vars.DRAIN_SECONDS || '300' }}
       LOG_JSON: "true"
       WORKERS: ${{ vars.WORKERS || '4' }}
@@ -87,28 +88,51 @@ jobs:
           BALE_TOKEN_B: ${{ secrets.BALE_TOKEN_B }}
           BALE_TOKEN_C: ${{ secrets.BALE_TOKEN_C }}
         run: |
-          ( while sleep 120; do bash scripts/state_save.sh || echo "::warning::periodic state save failed"; done ) &
+          (
+            while sleep 120; do
+              bash scripts/state_save.sh || echo "::warning::periodic state save failed"
+            done
+          ) &
           saver=$!
-          set -u
-          deadline=$((SECONDS + RUN_SECONDS))
-          trap 'kill "$saver" 2>/dev/null || true' EXIT INT TERM
-          while (( SECONDS < deadline )); do
-            remaining=$((deadline - SECONDS))
-            slice=$((remaining < 600 ? remaining : 600))
-            echo "::notice::Starting relay supervisor slice ($slice sec)"
-            code=0
-            timeout --signal=INT --kill-after=20s "${slice}s" python -m tg2bale_relay run --run-seconds 0 || code=$?
-            echo "::warning::Relay exited (code=$code); recovering and restarting in 5 seconds"
-            sleep 5
-          done
-          kill "$saver" 2>/dev/null || true
-          wait "$saver" 2>/dev/null || true
-          echo "::notice::Supervised cycle finished; saving state"
+
+          cleanup() {
+            kill "$saver" 2>/dev/null || true
+            wait "$saver" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          echo "::notice::Starting relay cycle for $RUN_SECONDS seconds"
+          set +e
+          python -m tg2bale_relay run --run-seconds "$RUN_SECONDS"
+          relay_rc=$?
+          set -e
+
+          cleanup
+          trap - EXIT
+          echo "::notice::Relay process exited with code $relay_rc"
+          exit "$relay_rc"
 
       # Skipped when restore/validation failed, so an empty DB can never overwrite good state.
       - name: Save state
+        id: save_state
         if: ${{ always() && steps.relay.conclusion != 'skipped' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
         run: bash scripts/state_save.sh
+
+      - name: Queue next relay cycle
+        if: ${{ !cancelled() && steps.save_state.conclusion == 'success' && steps.relay.conclusion != 'skipped' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --retry 4 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 20 --max-time 60 \
+            -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/relay.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"run_seconds":"20400"}}'
+          echo "::notice::Next relay cycle successfully queued"
