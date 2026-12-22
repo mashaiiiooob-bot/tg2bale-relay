@@ -101,6 +101,10 @@ class BaleClient:
     async def send_message(self, chat_id: str, text: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._call, "sendMessage", {"chat_id": chat_id, "text": text})
 
+    async def edit_message(self, chat_id: str, message_id: str, text: str) -> dict[str, Any]:
+        data = {"chat_id": chat_id, "message_id": int(message_id), "text": text}
+        return await asyncio.to_thread(self._call, "editMessageText", data)
+
     async def send_media(self, chat_id: str, path: Path, kind: JobKind, caption: str,
                          spec: MediaSpec | None = None) -> dict[str, Any]:
         method, field = _METHODS[kind]

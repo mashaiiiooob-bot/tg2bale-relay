@@ -17,6 +17,7 @@ from .db import AsyncDB
 from .errors import MediaTooLargeError, PermanentError, RelayError, TransientError, VideoProcessingError
 from .journal import UploadJournal
 from .models import Job, JobKind, MediaSpec
+from .status import StatusReporter, download_progress
 from .video_split import (
     build_part_caption,
     check_disk_space,
@@ -79,6 +80,7 @@ class DeliveryEngine:
         self.db = db
         self.runtimes = runtimes
         self.fetcher = fetcher
+        self.status = StatusReporter(settings.status_chat_id, settings.status_interval)
         self.journal = journal or UploadJournal(settings.journal_dir)
         self._ffmpeg_slots = asyncio.Semaphore(settings.video_split_max_concurrent)
 
@@ -140,12 +142,16 @@ class DeliveryEngine:
             check_disk_space(self.settings.temp_dir, int((spec.size or 0) * 2.5) + 64 * MiB)
         except VideoProcessingError as exc:
             raise TransientError(str(exc)) from exc
+        self.status.stage(job.id, "⬇️ دانلود از تلگرام")
+        token = download_progress.set(lambda done, total: self.status.progress(job.id, done, total))
         try:
             path = await self.fetcher.download(message, target)
         except RelayError:
             raise
         except Exception as exc:  # telethon errors etc.
             raise TransientError(f"download failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            download_progress.reset(token)
         if not path.is_file() or path.stat().st_size == 0:
             raise TransientError("download produced no data")
         return path
@@ -181,7 +187,10 @@ class DeliveryEngine:
             digest = await asyncio.to_thread(sha256_file, path)
             if await self.db.get_media_hash(job.tenant_id, cfg.chat_id, digest) is not None:
                 logger.info("duplicate content, skipping send", extra={"job_id": job.id})
+                self.status.stage(job.id, "♻️ فایل تکراری")
+                job.payload["duplicate"] = True
                 return
+            self.status.stage(job.id, f"⬆️ در حال آپلود به بله ({size / MiB:.1f} مگابایت)")
             try:
                 result = await rt.bale.send_media(cfg.chat_id, path, kind, inline_caption, spec)
             except PermanentError as exc:
@@ -227,6 +236,7 @@ class DeliveryEngine:
                 f"video needs {base_parts} parts (max {s.video_split_max_parts}); raise VIDEO_SPLIT_MAX_PARTS or pre-split"
             )
         split_dir = self.job_dir(job) / "split"
+        self.status.stage(job.id, "✂️ تقسیم ویدیو")
         logger.info(
             "splitting video size=%d target=%d base_parts=%d duration=%.1fs mode=%s",
             size, target, base_parts, info.duration_seconds, s.video_split_mode, extra={"job_id": job.id},
@@ -344,6 +354,7 @@ class DeliveryEngine:
                 kind=JobKind.VIDEO, caption=caption, file_name=part["filename"], mime_type="video/mp4",
                 size=part["size_bytes"], duration=part["duration_seconds"], width=spec.width, height=spec.height,
             )
+            self.status.stage(job.id, f"⬆️ آپلود پارت {part['part_index'] + 1} از {total} به بله")
             self.journal.write(state="sending", **ident)
             await self.db.mark_part_sending(part["id"])
             try:

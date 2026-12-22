@@ -67,6 +67,8 @@ class Settings:
     log_json: bool
     workers: int
     download_connections: int
+    status_chat_id: str
+    status_interval: float
     poll_interval: float
     run_seconds: int
     drain_seconds: int
@@ -130,6 +132,8 @@ class Settings:
             log_json=_bool(env, "LOG_JSON", False),
             workers=_int(env, "WORKERS", 4, 1),
             download_connections=min(_int(env, "DOWNLOAD_CONNECTIONS", 8, 1), 16),
+            status_chat_id=(env.get("STATUS_CHAT_ID") or "").strip(),
+            status_interval=_float(env, "STATUS_INTERVAL", 5.0, 2.0),
             poll_interval=_float(env, "POLL_INTERVAL", 3.0, 1.0),
             run_seconds=_int(env, "RUN_SECONDS", 0, 0),
             drain_seconds=_int(env, "DRAIN_SECONDS", 300, 0),

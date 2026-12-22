@@ -18,6 +18,7 @@ from .db import AsyncDB
 from .errors import ConfigError, TransientError
 from .logging_setup import register_secret
 from .models import JobKind, MediaSpec
+from .status import download_progress
 
 logger = logging.getLogger(__name__)
 _CHUNK = 512 * 1024  # largest MTProto GetFile request
@@ -158,7 +159,7 @@ class TelegramSource:
         if self.settings.download_connections > 1 and size >= _PARALLEL_MIN:
             path = await self._download_parallel(message, partial, size)
         else:
-            path = await self.client.download_media(message, file=str(partial))
+            path = await self.client.download_media(message, file=str(partial), progress_callback=download_progress.get())
         if not path:
             raise TransientError("telegram returned no media")
         Path(path).replace(target)
@@ -169,8 +170,11 @@ class TelegramSource:
         chunks = (size + _CHUNK - 1) // _CHUNK
         per_task = -(-chunks // self.settings.download_connections)
 
+        report, received = download_progress.get(), 0
+
         with target.open("wb") as fh:
             async def fetch(first: int) -> None:
+                nonlocal received
                 position = first * _CHUNK
                 async for chunk in self.client.iter_download(
                     message.media, offset=position, limit=min(per_task, chunks - first),
@@ -180,6 +184,9 @@ class TelegramSource:
                     fh.seek(position)
                     fh.write(chunk)
                     position += len(chunk)
+                    received += len(chunk)
+                    if report:
+                        report(received, size)
                 expected = min((first + per_task) * _CHUNK, size)
                 if position != expected:
                     raise TransientError(f"incomplete download segment ({position} != {expected})")

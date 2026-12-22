@@ -87,12 +87,17 @@ class WorkerPool:
     async def _run(self, job: Job) -> None:
         extra = {"job_id": job.id, "tenant_id": job.tenant_id}
         self.in_flight.add(job.id)
+        status = self.engine.status
+        runtime = self.engine.runtimes.get(job.tenant_id)
+        status.start(job, runtime.bale if runtime else None)
         try:
             await asyncio.wait_for(self.engine.process(job), timeout=self.settings.job_timeout_seconds)
             await self.db.complete_job(job.id)
             logger.info("job done", extra=extra)
+            status.finish(job.id, "♻️ تکراری بود و دوباره ارسال نشد" if job.payload.get("duplicate") else "✅ ارسال شد")
         except asyncio.CancelledError:
             await asyncio.shield(self.db.release_job(job.id))
+            status.finish(job.id, "⏸ متوقف شد؛ بعداً ادامه می‌یابد", keep=True)
             logger.warning("job cancelled; released without consuming an attempt", extra=extra)
             raise
         except asyncio.TimeoutError:
@@ -101,6 +106,7 @@ class WorkerPool:
             await self._retry(job, str(exc), exc.retry_after)
         except PermanentError as exc:
             await self.db.fail_job(job.id, str(exc))
+            status.finish(job.id, f"❌ ناموفق: {exc}")
             await self.engine.discard(job)
             logger.error("job failed permanently: %s", exc, extra=extra)
         except Exception as exc:
@@ -114,8 +120,10 @@ class WorkerPool:
         status = await self.db.retry_job(job.id, error, delay)
         if status == "failed":
             await self.engine.discard(job)
+            self.engine.status.finish(job.id, f"❌ ناموفق بعد از چند تلاش: {error}")
             logger.error("job exhausted %d attempts: %s", job.max_attempts, error, extra={"job_id": job.id})
         else:
+            self.engine.status.finish(job.id, f"🔁 خطا؛ تلاش دوباره تا {delay:.0f} ثانیه دیگر: {error}", keep=True)
             logger.warning("job will retry in %.0fs: %s", delay, error, extra={"job_id": job.id})
 
     async def maintenance_once(self) -> None:

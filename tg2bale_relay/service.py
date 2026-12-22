@@ -45,6 +45,7 @@ async def run_service(settings: Settings, tenants: list[TenantConfig], source_fa
             pass
 
     pool: WorkerPool | None = None
+    engine: DeliveryEngine | None = None
     health = None
     try:
         recovered = await adb.recover_all_processing()
@@ -82,6 +83,8 @@ async def run_service(settings: Settings, tenants: list[TenantConfig], source_fa
     finally:
         if pool is not None:
             await pool.cancel()
+        if engine is not None:
+            await engine.status.close()
         if health is not None:
             health.close()
         await source.stop()
