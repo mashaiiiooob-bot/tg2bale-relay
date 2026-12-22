@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+data/
+*.sqlite3*
+*.session
+config/tenants.json
+state-work/

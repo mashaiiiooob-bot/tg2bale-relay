@@ -1,0 +1,374 @@
+"""Delivery engine: text, single media and large-video split delivery with crash recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from .bale import BaleClient, extract_message_id, looks_like_caption_error
+from .config import Settings, TenantConfig
+from .db import AsyncDB
+from .errors import MediaTooLargeError, PermanentError, RelayError, TransientError, VideoProcessingError
+from .journal import UploadJournal
+from .models import Job, JobKind, MediaSpec
+from .video_split import (
+    build_part_caption,
+    check_disk_space,
+    extract_title,
+    probe_video,
+    sha256_file,
+    split_adaptive,
+    split_once,
+)
+
+logger = logging.getLogger(__name__)
+CAPTION_LIMIT = 1024
+TEXT_LIMIT = 4096
+MiB = 1024 * 1024
+
+
+@dataclass
+class TenantRuntime:
+    config: TenantConfig
+    bale: BaleClient
+
+
+class MediaFetcher(Protocol):
+    async def fetch_message(self, tenant: TenantConfig, source: str, message_id: int) -> Any | None: ...
+    async def download(self, message: Any, target: Path) -> Path: ...
+
+
+def safe_filename(name: str | None, fallback: str) -> str:
+    base = Path(name or "").name
+    base = re.sub(r"[^\w.\- ()\[\]]+", "_", base, flags=re.UNICODE).strip(" .")
+    return base[:120] or fallback
+
+
+def split_text(text: str, limit: int = TEXT_LIMIT) -> list[str]:
+    text = text.strip()
+    if len(text) <= limit:
+        return [text] if text else []
+    chunks: list[str] = []
+    while len(text) > limit:
+        cut = max(text.rfind("\n", 0, limit), text.rfind(" ", 0, limit))
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
+class DeliveryEngine:
+    def __init__(
+        self,
+        settings: Settings,
+        db: AsyncDB,
+        runtimes: dict[str, TenantRuntime],
+        fetcher: MediaFetcher,
+        journal: UploadJournal | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.runtimes = runtimes
+        self.fetcher = fetcher
+        self.journal = journal or UploadJournal(settings.journal_dir)
+        self._ffmpeg_slots = asyncio.Semaphore(settings.video_split_max_concurrent)
+
+    # ------------------------------------------------------------ paths
+    def job_dir(self, job: Job) -> Path:
+        return self.settings.temp_dir / job.tenant_id / f"job_{job.id}"
+
+    async def discard(self, job: Job) -> None:
+        await asyncio.to_thread(shutil.rmtree, self.job_dir(job), True)
+
+    # ------------------------------------------------------------ entry
+    async def process(self, job: Job) -> None:
+        rt = self.runtimes.get(job.tenant_id)
+        if rt is None:
+            raise PermanentError(f"unknown tenant {job.tenant_id!r}")
+        if job.kind == JobKind.TEXT:
+            await self._deliver_text(job, rt)
+            return
+        if "media" not in job.payload:
+            raise PermanentError("media job without media spec")
+        spec = MediaSpec.from_dict(job.payload["media"])
+        split = await self.db.get_split_by_job(job.id)
+        if split is not None:
+            await self._resume_split(job, rt, spec, split)
+        else:
+            path = await self._ensure_source(job, rt, spec)
+            if self._should_split(spec, path.stat().st_size, rt):
+                await self._split_and_deliver(job, rt, spec, path)
+            else:
+                await self._deliver_single(job, rt, spec, path)
+        if self.settings.video_split_cleanup or not split:
+            await self.discard(job)
+
+    # ------------------------------------------------------------- text
+    async def _deliver_text(self, job: Job, rt: TenantRuntime) -> None:
+        chunks = split_text(str(job.payload.get("text", "")))
+        if not chunks:
+            raise PermanentError("empty text message")
+        done = int(job.payload.get("chunks_done", 0))
+        for index in range(done, len(chunks)):
+            await rt.bale.send_message(rt.config.bale.chat_id, chunks[index])
+            await self.db.update_payload(job.id, {"chunks_done": index + 1})
+
+    # ------------------------------------------------------------ source
+    async def _ensure_source(self, job: Job, rt: TenantRuntime, spec: MediaSpec) -> Path:
+        src_dir = self.job_dir(job) / "source"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        target = src_dir / safe_filename(spec.file_name, f"media_{job.source_message_id}.bin")
+        if target.is_file() and target.stat().st_size > 0 and (
+            spec.size is None or target.stat().st_size == spec.size
+        ):
+            return target
+        if spec.size and spec.size > self.settings.max_download_bytes:
+            raise MediaTooLargeError(f"source is {spec.size} bytes, MAX_DOWNLOAD_BYTES is {self.settings.max_download_bytes}")
+        message = await self.fetcher.fetch_message(rt.config, job.source, job.source_message_id)
+        if message is None:
+            raise PermanentError("source message no longer available")
+        try:
+            check_disk_space(self.settings.temp_dir, int((spec.size or 0) * 2.5) + 64 * MiB)
+        except VideoProcessingError as exc:
+            raise TransientError(str(exc)) from exc
+        try:
+            path = await self.fetcher.download(message, target)
+        except RelayError:
+            raise
+        except Exception as exc:  # telethon errors etc.
+            raise TransientError(f"download failed: {type(exc).__name__}: {exc}") from exc
+        if not path.is_file() or path.stat().st_size == 0:
+            raise TransientError("download produced no data")
+        return path
+
+    # ------------------------------------------------------------ single
+    def _should_split(self, spec: MediaSpec, size: int, rt: TenantRuntime) -> bool:
+        if not self.settings.video_split_enabled or spec.kind != JobKind.VIDEO:
+            return False
+        is_mp4 = (spec.mime_type or "").lower() == "video/mp4"
+        limit = rt.config.bale.video_max_bytes if is_mp4 else rt.config.bale.file_max_bytes
+        return size > limit
+
+    async def _deliver_single(self, job: Job, rt: TenantRuntime, spec: MediaSpec, path: Path) -> None:
+        cfg = rt.config.bale
+        size = path.stat().st_size
+        kind = spec.kind
+        if kind == JobKind.PHOTO and size > cfg.photo_max_bytes:
+            kind = JobKind.DOCUMENT
+        if kind == JobKind.VIDEO and (spec.mime_type or "").lower() != "video/mp4":
+            kind = JobKind.DOCUMENT
+        limit = {JobKind.PHOTO: cfg.photo_max_bytes, JobKind.VIDEO: cfg.video_max_bytes}.get(kind, cfg.file_max_bytes)
+        if size > limit:
+            if rt.config.send_unsupported_notice:
+                try:
+                    await rt.bale.send_message(cfg.chat_id, f"⚠️ {spec.file_name or 'file'} is too large to relay ({size} bytes)")
+                except RelayError:
+                    pass
+            raise MediaTooLargeError(f"{kind.value} is {size} bytes, tenant limit {limit}")
+
+        caption = spec.caption.strip()
+        inline_caption = caption if len(caption) <= CAPTION_LIMIT else ""
+        if not job.payload.get("media_sent"):
+            digest = await asyncio.to_thread(sha256_file, path)
+            if await self.db.get_media_hash(job.tenant_id, cfg.chat_id, digest) is not None:
+                logger.info("duplicate content, skipping send", extra={"job_id": job.id})
+                return
+            try:
+                result = await rt.bale.send_media(cfg.chat_id, path, kind, inline_caption, spec)
+            except PermanentError as exc:
+                if inline_caption and not isinstance(exc, MediaTooLargeError) and looks_like_caption_error(exc):
+                    result = await rt.bale.send_media(cfg.chat_id, path, kind, "", spec)
+                    inline_caption, caption = "", caption
+                else:
+                    raise
+            await self.db.store_media_hash(job.tenant_id, cfg.chat_id, digest, extract_message_id(result))
+            await self.db.update_payload(job.id, {"media_sent": True})
+        if caption and not inline_caption:
+            for index, chunk in enumerate(split_text(caption)):
+                if index >= int(job.payload.get("caption_chunks_done", 0)):
+                    await rt.bale.send_message(cfg.chat_id, chunk)
+                    await self.db.update_payload(job.id, {"caption_chunks_done": index + 1})
+
+    # ------------------------------------------------------------- split
+    def _effective_target(self, rt: TenantRuntime) -> int:
+        s, limit = self.settings, rt.config.bale.video_max_bytes
+        scaled = int(s.video_split_target_bytes * limit / s.bale_video_max_bytes)
+        target = min(scaled, int(limit * 0.94))
+        if target < s.video_min_part_bytes:
+            raise PermanentError(
+                f"effective split target {target} < VIDEO_MIN_PART_BYTES {s.video_min_part_bytes} "
+                f"(tenant video limit {limit})"
+            )
+        return target
+
+    async def _split_and_deliver(self, job: Job, rt: TenantRuntime, spec: MediaSpec, path: Path) -> None:
+        s = self.settings
+        size = path.stat().st_size
+        target = self._effective_target(rt)
+        try:
+            check_disk_space(s.temp_dir, int(size * 1.3) + 32 * MiB)
+            info = await probe_video(path)
+        except VideoProcessingError as exc:
+            raise PermanentError(f"cannot prepare video: {exc}") from exc
+        if not info.duration_seconds or not info.has_video:
+            raise PermanentError("source has no usable video stream or duration; refusing to split")
+        base_parts = max(2, math.ceil(size / target))
+        if base_parts > s.video_split_max_parts:
+            raise MediaTooLargeError(
+                f"video needs {base_parts} parts (max {s.video_split_max_parts}); raise VIDEO_SPLIT_MAX_PARTS or pre-split"
+            )
+        split_dir = self.job_dir(job) / "split"
+        logger.info(
+            "splitting video size=%d target=%d base_parts=%d duration=%.1fs mode=%s",
+            size, target, base_parts, info.duration_seconds, s.video_split_mode, extra={"job_id": job.id},
+        )
+        async with self._ffmpeg_slots:
+            try:
+                result = await split_adaptive(
+                    input_path=path, output_dir=split_dir, info=info, base_parts=base_parts,
+                    target_bytes=target, mode=s.video_split_mode, total_timeout=s.video_split_timeout,
+                    max_attempts=s.video_split_max_attempts, max_parts=s.video_split_max_parts,
+                    preset=s.video_split_preset, verify_decode=s.video_verify_decode,
+                )
+            except VideoProcessingError as exc:
+                await asyncio.to_thread(shutil.rmtree, split_dir, True)
+                raise PermanentError(f"video split failed: {exc}") from exc
+            except BaseException:
+                await asyncio.to_thread(shutil.rmtree, split_dir, True)
+                raise
+        parts_meta = []
+        for part, pinfo in zip(result.parts, result.infos):
+            parts_meta.append({
+                "filename": part.name,
+                "size_bytes": part.stat().st_size,
+                "sha256": await asyncio.to_thread(sha256_file, part),
+                "duration_seconds": pinfo.duration_seconds,
+            })
+        split_id = await self.db.create_split(
+            job_id=job.id, tenant_id=job.tenant_id, destination_chat_id=rt.config.bale.chat_id,
+            title=extract_title(spec.caption, spec.file_name, info), original_caption=spec.caption,
+            split_mode=result.mode_used, split_dir=str(split_dir), parts=parts_meta,
+        )
+        logger.info("split persisted split_id=%s parts=%d mode=%s", split_id, len(parts_meta), result.mode_used, extra={"job_id": job.id})
+        await self._upload_parts(job, rt, spec, split_id)
+
+    async def _resume_split(self, job: Job, rt: TenantRuntime, spec: MediaSpec, split: Any) -> None:
+        parts = await self.db.get_parts(split["id"])
+        split_dir = Path(split["split_dir"])
+        missing = [p for p in parts if p["status"] != "done" and not (split_dir / p["filename"]).is_file()]
+        if not missing:
+            await self._upload_parts(job, rt, spec, split["id"])
+            return
+        # Split files are gone (ephemeral runner / cleanup). Re-create them with the SAME plan.
+        logger.warning("split files missing for job %s; rebuilding with stored plan", job.id)
+        delivered = [p for p in parts if p["status"] == "done"]
+        path = await self._ensure_source(job, rt, spec)
+        try:
+            info = await probe_video(path)
+            async with self._ffmpeg_slots:
+                new_parts = await split_once(
+                    input_path=path, output_dir=split_dir, mode=split["split_mode"],
+                    num_parts=split["total_parts"], duration=info.duration_seconds or 0,
+                    target_bytes=self._effective_target(rt), timeout=self.settings.video_split_timeout,
+                    preset=self.settings.video_split_preset, height=info.height,
+                )
+        except VideoProcessingError as exc:
+            logger.warning("deterministic rebuild failed: %s", exc)
+            new_parts = []
+        identical = len(new_parts) == len(parts) and all(
+            n.name == p["filename"] and n.stat().st_size == p["size_bytes"] and sha256_file(n) == p["sha256"]
+            for n, p in zip(new_parts, parts)
+        )
+        if identical:
+            await self._upload_parts(job, rt, spec, split["id"])
+            return
+        if delivered:
+            logger.warning(
+                "split is not reproducible; restarting job %s from scratch. %d part(s) already delivered "
+                "WILL BE DUPLICATED", job.id, len(delivered),
+            )
+        await self.db.delete_split(split["id"])
+        self.journal.clear_job(job.tenant_id, job.id)
+        await self._split_and_deliver(job, rt, spec, path)
+
+    async def _upload_parts(self, job: Job, rt: TenantRuntime, spec: MediaSpec, split_id: int) -> None:
+        split = await self.db.get_split(split_id)
+        if split is None:
+            raise PermanentError(f"split {split_id} disappeared")
+        total = int(split["total_parts"])
+        split_dir = Path(split["split_dir"])
+        chat_id = rt.config.bale.chat_id
+        for part in await self.db.get_parts(split_id):
+            if part["status"] == "done":
+                continue
+            ident = {
+                "tenant_id": job.tenant_id, "job_id": job.id, "split_uid": split["split_uid"],
+                "part_index": part["part_index"], "filename": part["filename"],
+                "size_bytes": part["size_bytes"], "sha256": part["sha256"],
+            }
+            record = self.journal.read_validated(**ident)
+            if record and record["state"] == "sent":
+                logger.warning("part %d recovered from journal (DB was behind)", part["part_index"] + 1, extra={"job_id": job.id})
+                await self.db.mark_part_done(part["id"], record.get("bale_message_id"), "recovered from journal")
+                continue
+            ambiguous = part["status"] == "sending" or (record is not None and record["state"] == "sending")
+            if ambiguous and self.settings.ambiguous_policy == "skip":
+                logger.warning("part %d outcome unknown; AMBIGUOUS_POLICY=skip, assuming delivered", part["part_index"] + 1)
+                await self.db.mark_part_done(part["id"], None, "assumed delivered (ambiguous, skip policy)")
+                continue
+            if ambiguous:
+                logger.warning("part %d outcome unknown; resending (possible duplicate)", part["part_index"] + 1, extra={"job_id": job.id})
+
+            part_path = split_dir / part["filename"]
+            if not part_path.is_file():
+                raise TransientError(f"part file missing: {part['filename']}")
+            if part_path.stat().st_size != part["size_bytes"] or await asyncio.to_thread(sha256_file, part_path) != part["sha256"]:
+                raise PermanentError(f"part {part['filename']} does not match its recorded fingerprint")
+            if part["size_bytes"] > rt.config.bale.video_max_bytes:
+                raise MediaTooLargeError(f"part {part['part_index'] + 1} exceeds tenant video limit")
+
+            caption = build_part_caption(
+                part_index=part["part_index"], total_parts=total, title=split["title"] or "",
+                original_caption=split["original_caption"] or "", label_template=self.settings.part_label,
+            )
+            part_spec = MediaSpec(
+                kind=JobKind.VIDEO, caption=caption, file_name=part["filename"], mime_type="video/mp4",
+                size=part["size_bytes"], duration=part["duration_seconds"], width=spec.width, height=spec.height,
+            )
+            self.journal.write(state="sending", **ident)
+            await self.db.mark_part_sending(part["id"])
+            try:
+                result = await rt.bale.send_media(chat_id, part_path, JobKind.VIDEO, caption, part_spec)
+            except TransientError as exc:
+                await self._part_failed(part, ident, exc, ambiguous=exc.maybe_delivered)
+                raise
+            except PermanentError as exc:
+                await self._part_failed(part, ident, exc, ambiguous=False)
+                raise
+            message_id = extract_message_id(result)
+            self.journal.write(state="sent", bale_message_id=message_id, **ident)
+            try:
+                await self.db.mark_part_done(part["id"], message_id)
+            except Exception:
+                logger.critical("part %d delivered but DB write failed; journal will recover it", part["part_index"] + 1, exc_info=True)
+                raise
+            logger.info("uploaded part %d/%d", part["part_index"] + 1, total, extra={"job_id": job.id})
+
+        await self.db.complete_split(split_id)
+        if self.settings.video_split_cleanup:
+            await asyncio.to_thread(shutil.rmtree, split_dir, True)
+            self.journal.clear_job(job.tenant_id, job.id)
+
+    async def _part_failed(self, part: Any, ident: dict[str, Any], exc: Exception, *, ambiguous: bool) -> None:
+        if not ambiguous:
+            self.journal.write(state="failed", **ident)
+        await self.db.mark_part_failed(part["id"], str(exc), ambiguous=ambiguous)

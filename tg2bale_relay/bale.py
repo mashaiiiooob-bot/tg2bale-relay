@@ -1,0 +1,110 @@
+"""Bale Bot API client (Telegram-style Bot API at https://tapi.bale.ai).
+
+Bale offers no idempotency key, so a request whose outcome is unknown (timeout,
+connection reset, 5xx) is reported with maybe_delivered=True and may be duplicated
+if it is retried.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from .config import BaleConfig
+from .errors import MediaTooLargeError, PermanentError, TransientError
+from .logging_setup import redact, register_secret
+from .models import JobKind, MediaSpec
+
+_METHODS = {
+    JobKind.PHOTO: ("sendPhoto", "photo"),
+    JobKind.VIDEO: ("sendVideo", "video"),
+    JobKind.DOCUMENT: ("sendDocument", "document"),
+    JobKind.AUDIO: ("sendAudio", "audio"),
+}
+_NOT_SENT = ("Failed to establish a new connection", "Name or service not known", "Temporary failure in name resolution")
+
+
+def extract_message_id(result: dict[str, Any] | None) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    inner = result.get("result", result)
+    if isinstance(inner, dict) and inner.get("message_id") is not None:
+        return str(inner["message_id"])
+    return None
+
+
+def looks_like_caption_error(exc: Exception) -> bool:
+    return "caption" in str(exc).lower()
+
+
+class BaleClient:
+    def __init__(self, config: BaleConfig) -> None:
+        self.config = config
+        register_secret(config.token)
+
+    def _url(self, method: str) -> str:
+        return f"{self.config.base_url}/bot{self.config.token}/{method}"
+
+    def _call(self, method: str, data: dict[str, Any], file_path: Path | None = None,
+              field: str | None = None, mime: str | None = None) -> dict[str, Any]:
+        timeout = (15, self.config.timeout_seconds)
+        try:
+            if file_path is not None and field:
+                with file_path.open("rb") as fh:
+                    resp = requests.post(
+                        self._url(method), data=data, timeout=timeout,
+                        files={field: (file_path.name, fh, mime or "application/octet-stream")},
+                    )
+            else:
+                resp = requests.post(self._url(method), json=data, timeout=timeout)
+        except requests.exceptions.ConnectTimeout as exc:
+            raise TransientError(f"bale connect timeout: {redact(str(exc))[:200]}") from None
+        except requests.exceptions.RequestException as exc:
+            text = redact(str(exc))[:300]
+            sent = not any(marker in text for marker in _NOT_SENT)
+            raise TransientError(f"bale network error ({type(exc).__name__}): {text}", maybe_delivered=sent) from None
+
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        description = str(body.get("description") or resp.text[:200])
+        if resp.status_code == 429:
+            retry = (body.get("parameters") or {}).get("retry_after") or resp.headers.get("Retry-After")
+            try:
+                retry_after = float(retry) if retry is not None else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise TransientError(f"bale rate limited: {description}", retry_after=retry_after)
+        if resp.status_code >= 500:
+            raise TransientError(f"bale server error {resp.status_code}: {description}", maybe_delivered=True)
+        low = description.lower()
+        if resp.status_code == 413 or "too large" in low or "too big" in low:
+            raise MediaTooLargeError(f"bale rejected size: {description}")
+        if resp.status_code >= 400 or not body.get("ok", False):
+            raise PermanentError(f"bale error {resp.status_code}: {description}")
+        return body
+
+    async def send_message(self, chat_id: str, text: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._call, "sendMessage", {"chat_id": chat_id, "text": text})
+
+    async def send_media(self, chat_id: str, path: Path, kind: JobKind, caption: str,
+                         spec: MediaSpec | None = None) -> dict[str, Any]:
+        method, field = _METHODS[kind]
+        data: dict[str, Any] = {"chat_id": chat_id}
+        if caption:
+            data["caption"] = caption
+        if kind == JobKind.VIDEO and spec is not None:
+            for key in ("duration", "width", "height"):
+                value = getattr(spec, key)
+                if value:
+                    data[key] = int(value)
+        mime = (spec.mime_type if spec and spec.mime_type else None) or mimetypes.guess_type(path.name)[0]
+        return await asyncio.to_thread(self._call, method, data, path, field, mime)
+
+    async def get_me(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._call, "getMe", {})

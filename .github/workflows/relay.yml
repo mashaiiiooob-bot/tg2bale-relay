@@ -1,0 +1,99 @@
+name: relay
+
+# Bounded, scheduled relay runs. NOT a 24/7 service: see README "What GitHub Actions can and cannot do".
+on:
+  schedule:
+    - cron: "*/30 * * * *"        # GitHub may delay or skip scheduled runs
+  workflow_dispatch:
+    inputs:
+      run_seconds:
+        description: "Seconds to poll before draining and exiting"
+        default: "1500"
+
+permissions:
+  contents: write                  # only to push the encrypted `state` branch
+
+concurrency:
+  group: tg2bale-relay             # one run at a time: never two writers on the state
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    if: ${{ vars.RELAY_ENABLED != 'false' }}   # set repository variable RELAY_ENABLED=false to pause
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONUNBUFFERED: "1"
+      DATA_DIR: ${{ github.workspace }}/data
+      RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '1500' }}
+      DRAIN_SECONDS: ${{ vars.DRAIN_SECONDS || '300' }}
+      LOG_JSON: "true"
+      WORKERS: ${{ vars.WORKERS || '2' }}
+      VIDEO_SPLIT_MODE: ${{ vars.VIDEO_SPLIT_MODE || 'auto' }}
+      PART_LABEL: ${{ vars.PART_LABEL || 'Part {i}/{n}' }}
+      MAX_MESSAGE_AGE_HOURS: ${{ vars.MAX_MESSAGE_AGE_HOURS || '48' }}
+      AMBIGUOUS_POLICY: ${{ vars.AMBIGUOUS_POLICY || 'resend' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install FFmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n1
+
+      - run: pip install -r requirements.txt
+
+      - name: Validate configuration (no network, no secrets printed)
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TENANTS_JSON: ${{ secrets.TENANTS_JSON }}
+          BALE_TOKEN: ${{ secrets.BALE_TOKEN }}
+          BALE_TOKEN_B: ${{ secrets.BALE_TOKEN_B }}
+          BALE_TOKEN_C: ${{ secrets.BALE_TOKEN_C }}
+        run: python -m tg2bale_relay check-config
+
+      - name: Restore state (fails closed if saved state cannot be read)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
+        run: bash scripts/state_restore.sh
+
+      - name: Run relay
+        id: relay
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TENANTS_JSON: ${{ secrets.TENANTS_JSON }}
+          BALE_TOKEN: ${{ secrets.BALE_TOKEN }}
+          BALE_TOKEN_B: ${{ secrets.BALE_TOKEN_B }}
+          BALE_TOKEN_C: ${{ secrets.BALE_TOKEN_C }}
+        run: |
+          ( while sleep 120; do bash scripts/state_save.sh || echo "::warning::periodic state save failed"; done ) &
+          saver=$!
+          code=0
+          python -m tg2bale_relay run --run-seconds "$RUN_SECONDS" || code=$?
+          kill "$saver" 2>/dev/null || true
+          exit "$code"
+
+      # Skipped when restore/validation failed, so an empty DB can never overwrite good state.
+      - name: Save state
+        if: ${{ always() && steps.relay.conclusion != 'skipped' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STATE_PASSPHRASE: ${{ secrets.STATE_PASSPHRASE }}
+        run: bash scripts/state_save.sh

@@ -1,0 +1,397 @@
+"""FFmpeg probing, splitting (stream-copy / re-encode), adaptive retries and verification."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import os
+import shutil
+import signal
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .errors import VideoProcessingError
+
+logger = logging.getLogger(__name__)
+
+MP4_COPY_VIDEO = {"h264", "hevc"}
+MP4_COPY_AUDIO = {"aac", "mp3"}
+
+
+@dataclass
+class VideoInfo:
+    duration_seconds: float | None
+    bit_rate: int | None
+    width: int | None
+    height: int | None
+    video_codec: str | None
+    audio_codec: str | None
+    has_video: bool
+    has_audio: bool
+    title: str | None
+    size_bytes: int
+
+
+@dataclass
+class SplitResult:
+    parts: list[Path]
+    mode_used: str
+    num_parts: int
+    infos: list[VideoInfo]
+
+
+# ---------------------------------------------------------------- subprocess
+async def run_cmd(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+    """Run a subprocess; on timeout OR cancellation kill its whole process group and reap it."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        await _terminate(proc)
+        raise VideoProcessingError(f"{Path(cmd[0]).name} timed out after {timeout:.0f}s") from None
+    except BaseException:  # includes CancelledError: never orphan ffmpeg
+        await _terminate(proc)
+        raise
+    return proc.returncode or 0, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+
+
+async def _terminate(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=10))
+    except (asyncio.TimeoutError, ProcessLookupError):
+        pass
+
+
+# --------------------------------------------------------------------- probe
+def _positive_float(*candidates: object) -> float | None:
+    for c in candidates:
+        try:
+            v = float(c)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            return v
+    return None
+
+
+async def probe_video(path: Path, timeout: float = 120.0) -> VideoInfo:
+    code, out, err = await run_cmd(
+        ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+        timeout,
+    )
+    if code != 0:
+        raise VideoProcessingError(f"ffprobe failed (code {code}): {err[:300]}")
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise VideoProcessingError(f"ffprobe returned invalid JSON: {exc}") from exc
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    bit_rate = _positive_float(fmt.get("bit_rate"), (video or {}).get("bit_rate"))
+    return VideoInfo(
+        duration_seconds=_positive_float(fmt.get("duration"), (video or {}).get("duration")),
+        bit_rate=int(bit_rate) if bit_rate else None,
+        width=(video or {}).get("width"),
+        height=(video or {}).get("height"),
+        video_codec=(video or {}).get("codec_name"),
+        audio_codec=(audio or {}).get("codec_name"),
+        has_video=video is not None,
+        has_audio=audio is not None,
+        title=(fmt.get("tags") or {}).get("title"),
+        size_bytes=path.stat().st_size,
+    )
+
+
+def copy_is_safe(info: VideoInfo) -> bool:
+    """Stream copy into MP4 is only safe for H.264/HEVC video and AAC/MP3 (or no) audio."""
+    return (
+        info.has_video
+        and info.video_codec in MP4_COPY_VIDEO
+        and (not info.has_audio or info.audio_codec in MP4_COPY_AUDIO)
+    )
+
+
+# ------------------------------------------------------------------ splitting
+def _clean_dir(output_dir: Path) -> None:
+    if output_dir.exists():
+        for entry in output_dir.iterdir():
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _collect(output_dir: Path) -> list[Path]:
+    return sorted(output_dir.glob("part_*.mp4"))
+
+
+async def split_stream_copy(
+    input_path: Path, output_dir: Path, num_parts: int, duration: float, timeout: float
+) -> list[Path]:
+    segment_time = duration / num_parts
+    cmd = [
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(input_path),
+        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        "-c", "copy",
+        "-f", "segment", "-segment_time", f"{segment_time:.3f}",
+        "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart",
+        "-reset_timestamps", "1",
+        str(output_dir / "part_%04d.mp4"),
+    ]
+    code, _out, err = await run_cmd(cmd, timeout)
+    if code != 0:
+        raise VideoProcessingError(f"stream-copy split failed: {err[:400]}")
+    return _collect(output_dir)
+
+
+def reencode_bitrates(target_bytes: int, segment_seconds: float) -> tuple[int, int]:
+    """Return (video_kbps, audio_kbps) so one part of segment_seconds fits target_bytes.
+
+    The budget is per PART duration (not the whole video) and keeps 12% headroom
+    for container overhead and rate-control drift.
+    """
+    if segment_seconds <= 0:
+        raise VideoProcessingError(f"invalid segment duration {segment_seconds}")
+    total_kbps = int(target_bytes * 8 * 0.88 / segment_seconds / 1000)
+    total_kbps = max(120, total_kbps)
+    audio_kbps = 128 if total_kbps > 600 else 64 if total_kbps > 250 else 32
+    video_kbps = max(60, total_kbps - audio_kbps - 16)
+    return video_kbps, audio_kbps
+
+
+async def split_reencode(
+    input_path: Path,
+    output_dir: Path,
+    num_parts: int,
+    duration: float,
+    target_bytes: int,
+    timeout: float,
+    preset: str,
+    height: int | None,
+) -> list[Path]:
+    segment_time = duration / num_parts
+    v_kbps, a_kbps = reencode_bitrates(target_bytes, segment_time)
+    vf: list[str] = []
+    if height and v_kbps < 150 and height > 360:
+        vf = ["-vf", "scale=-2:360"]
+    elif height and v_kbps < 400 and height > 480:
+        vf = ["-vf", "scale=-2:480"]
+    cmd = [
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(input_path),
+        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        *vf,
+        "-c:v", "libx264", "-preset", preset, "-pix_fmt", "yuv420p",
+        "-b:v", f"{v_kbps}k", "-maxrate", f"{int(v_kbps * 1.1)}k", "-bufsize", f"{v_kbps}k",
+        "-c:a", "aac", "-b:a", f"{a_kbps}k",
+        "-force_key_frames", f"expr:gte(t,n_forced*{segment_time:.3f})", "-sc_threshold", "0",
+        "-f", "segment", "-segment_time", f"{segment_time:.3f}",
+        "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart",
+        "-reset_timestamps", "1",
+        str(output_dir / "part_%04d.mp4"),
+    ]
+    code, _out, err = await run_cmd(cmd, timeout)
+    if code != 0:
+        raise VideoProcessingError(f"re-encode split failed: {err[:400]}")
+    return _collect(output_dir)
+
+
+def check_part_sizes(parts: list[Path], target_bytes: int) -> None:
+    if len(parts) < 2:
+        raise VideoProcessingError(f"split produced {len(parts)} part(s); need at least 2")
+    for part in parts:
+        size = part.stat().st_size
+        if size == 0:
+            raise VideoProcessingError(f"empty part {part.name}")
+        if size > target_bytes:
+            raise VideoProcessingError(f"part {part.name} is {size} bytes > target {target_bytes}")
+
+
+async def split_once(
+    *,
+    input_path: Path,
+    output_dir: Path,
+    mode: str,
+    num_parts: int,
+    duration: float,
+    target_bytes: int,
+    timeout: float,
+    preset: str = "veryfast",
+    height: int | None = None,
+) -> list[Path]:
+    """One exact split attempt (mode is 'copy' or 'reencode'); validates part sizes."""
+    _clean_dir(output_dir)
+    if mode == "copy":
+        parts = await split_stream_copy(input_path, output_dir, num_parts, duration, timeout)
+    elif mode == "reencode":
+        parts = await split_reencode(
+            input_path, output_dir, num_parts, duration, target_bytes, timeout, preset, height
+        )
+    else:
+        raise ValueError(f"invalid split mode {mode!r}")
+    check_part_sizes(parts, target_bytes)
+    return parts
+
+
+def plan_attempts(mode: str, copy_ok: bool, base_parts: int, max_attempts: int, max_parts: int) -> list[tuple[str, int]]:
+    """Ordered (mode, part_count) attempts.
+
+    auto:      copy(n) -> reencode(n) -> reencode(1.25n) -> reencode(1.5n) ...
+    copy:      copy(n) -> copy(1.25n) -> copy(1.5n) ...
+    reencode:  reencode(n) -> reencode(1.25n) -> ...
+    Copy attempts use 8% headroom because keyframe-aligned cuts make part sizes uneven.
+    """
+    plan: list[tuple[str, int]] = []
+    if mode in ("auto", "copy") and copy_ok:
+        plan.append(("copy", min(max_parts, math.ceil(base_parts * 1.08))))
+    elif mode == "copy":
+        raise VideoProcessingError("VIDEO_SPLIT_MODE=copy but source codecs are not MP4 copy-safe")
+    growth = (1.0, 1.25, 1.5, 2.0, 3.0)
+    follow = "copy" if mode == "copy" else "reencode"
+    for g in growth:
+        n = min(max_parts, max(2, math.ceil(base_parts * g)))
+        if mode == "copy" and g == 1.0:
+            continue
+        entry = (follow, n)
+        if entry not in plan:
+            plan.append(entry)
+    return plan[:max_attempts]
+
+
+async def split_adaptive(
+    *,
+    input_path: Path,
+    output_dir: Path,
+    info: VideoInfo,
+    base_parts: int,
+    target_bytes: int,
+    mode: str,
+    total_timeout: float,
+    max_attempts: int,
+    max_parts: int,
+    preset: str,
+    verify_decode: bool = False,
+) -> SplitResult:
+    if not info.duration_seconds:
+        raise VideoProcessingError("unknown duration; cannot split")
+    deadline = time.monotonic() + total_timeout
+    plan = plan_attempts(mode, copy_is_safe(info), base_parts, max_attempts, max_parts)
+    last: Exception | None = None
+    for attempt, (m, n) in enumerate(plan, 1):
+        remaining = deadline - time.monotonic()
+        if remaining < 5:
+            break
+        try:
+            parts = await split_once(
+                input_path=input_path, output_dir=output_dir, mode=m, num_parts=n,
+                duration=info.duration_seconds, target_bytes=target_bytes,
+                timeout=remaining, preset=preset, height=info.height,
+            )
+            infos = await verify_parts(parts, info.duration_seconds, verify_decode, max(5.0, deadline - time.monotonic()))
+            logger.info("split ok: mode=%s parts=%d attempt=%d/%d", m, len(parts), attempt, len(plan))
+            return SplitResult(parts=parts, mode_used=m, num_parts=len(parts), infos=infos)
+        except VideoProcessingError as exc:
+            last = exc
+            logger.warning("split attempt %d/%d (mode=%s parts=%d) failed: %s", attempt, len(plan), m, n, exc)
+    raise VideoProcessingError(f"adaptive split failed after {len(plan)} planned attempt(s): {last}")
+
+
+# --------------------------------------------------------------- verification
+async def verify_part_playable(path: Path, timeout: float = 60.0, decode: bool = False) -> VideoInfo:
+    info = await probe_video(path, timeout)
+    if not info.has_video or not info.width or not info.height:
+        raise VideoProcessingError(f"{path.name}: no valid video stream")
+    if not info.duration_seconds:
+        raise VideoProcessingError(f"{path.name}: invalid duration")
+    if decode:
+        code, _o, err = await run_cmd(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-f", "null", "-"], max(timeout, 300)
+        )
+        if code != 0 or err.strip():
+            raise VideoProcessingError(f"{path.name}: decode errors: {err[:200]}")
+    return info
+
+
+async def verify_parts(parts: list[Path], source_duration: float, decode: bool, timeout: float) -> list[VideoInfo]:
+    infos = [await verify_part_playable(p, min(60.0, timeout), decode) for p in parts]
+    total = sum(i.duration_seconds or 0 for i in infos)
+    tolerance = max(2.0, source_duration * 0.03, 0.5 * len(parts))
+    if abs(total - source_duration) > tolerance:
+        raise VideoProcessingError(
+            f"part durations sum to {total:.1f}s but source is {source_duration:.1f}s (tolerance {tolerance:.1f}s)"
+        )
+    return infos
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while block := fh.read(chunk):
+            h.update(block)
+    return h.hexdigest()
+
+
+def check_disk_space(path: Path, required_bytes: int) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(path).free
+    if free < required_bytes:
+        raise VideoProcessingError(f"insufficient disk space: need {required_bytes}, free {free} at {path}")
+
+
+# -------------------------------------------------------------------- captions
+def build_part_caption(
+    *, part_index: int, total_parts: int, title: str, original_caption: str,
+    label_template: str = "Part {i}/{n}", max_length: int = 1024,
+) -> str:
+    """Header on every part; original caption only on the first part, truncated to fit."""
+    label = label_template.format(i=part_index + 1, n=total_parts)
+    title = " ".join((title or "").split())[: max(0, min(100, max_length // 2 - len(label) - 6))]
+    header = f"🎬 {title} | {label}" if title else f"🎬 {label}"
+    if part_index != 0 or not original_caption.strip():
+        return header[:max_length]
+    body = original_caption.strip()
+    room = max_length - len(header) - 2
+    if room < 30:
+        return header[:max_length]
+    if len(body) > room:
+        body = body[: room - 1].rstrip() + "…"
+    return f"{header}\n\n{body}"
+
+
+def extract_title(caption: str | None, file_name: str | None, info: VideoInfo | None) -> str:
+    def clean(text: str) -> str:
+        return "".join(ch for ch in text if ch == "\t" or (ch >= " " and ch not in "\x7f\x80\x9f")).strip()[:100]
+
+    candidates: list[str] = []
+    if info and info.title:
+        candidates.append(info.title)
+    if caption and caption.strip():
+        candidates.append(caption.strip().split("\n", 1)[0])
+    if file_name:
+        candidates.append(Path(file_name).stem)
+    for c in candidates:
+        if cleaned := clean(c):
+            return cleaned
+    return "Video"
