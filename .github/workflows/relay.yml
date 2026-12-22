@@ -70,6 +70,9 @@ jobs:
           BALE_TOKEN: ${{ secrets.BALE_TOKEN }}
           BALE_TOKEN_B: ${{ secrets.BALE_TOKEN_B }}
           BALE_TOKEN_C: ${{ secrets.BALE_TOKEN_C }}
+          BALE_CONTROL_TOKEN: ${{ secrets.BALE_CONTROL_TOKEN }}
+          BALE_CONTROL_CHAT_ID: ${{ vars.BALE_CONTROL_CHAT_ID }}
+          BALE_CONTROL_ADMIN_IDS: ${{ vars.BALE_CONTROL_ADMIN_IDS }}
         run: python -m tg2bale_relay check-config
 
       - name: Restore state
@@ -90,6 +93,9 @@ jobs:
           BALE_TOKEN: ${{ secrets.BALE_TOKEN }}
           BALE_TOKEN_B: ${{ secrets.BALE_TOKEN_B }}
           BALE_TOKEN_C: ${{ secrets.BALE_TOKEN_C }}
+          BALE_CONTROL_TOKEN: ${{ secrets.BALE_CONTROL_TOKEN }}
+          BALE_CONTROL_CHAT_ID: ${{ vars.BALE_CONTROL_CHAT_ID }}
+          BALE_CONTROL_ADMIN_IDS: ${{ vars.BALE_CONTROL_ADMIN_IDS }}
         run: |
           set -e
           save_lock="$RUNNER_TEMP/tg2bale-state-save.lock"

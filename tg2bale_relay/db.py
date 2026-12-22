@@ -18,7 +18,7 @@ from typing import Any, Iterator
 
 from .models import Job
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -98,6 +98,49 @@ CREATE TABLE IF NOT EXISTS video_parts (
     updated_at REAL NOT NULL,
     UNIQUE (split_id, part_index)
 );
+
+CREATE TABLE IF NOT EXISTS routes (
+    route_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    destination_chat_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    archived_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_routes_active_source
+    ON routes(tenant_id, source) WHERE archived_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_routes_enabled ON routes(enabled, archived_at);
+
+CREATE TABLE IF NOT EXISTS route_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    route_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control_updates (
+    update_id INTEGER PRIMARY KEY,
+    processed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control_users (
+    user_id TEXT PRIMARY KEY,
+    private_chat_id TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control_sessions (
+    user_id TEXT PRIMARY KEY,
+    stage TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    expires_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control_panel (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -121,6 +164,16 @@ class Database:
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
+        self._migrate_jobs()
+
+    def _migrate_jobs(self) -> None:
+        with self._tx() as c:
+            columns = {row[1] for row in c.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "route_id" not in columns:
+                c.execute("ALTER TABLE jobs ADD COLUMN route_id TEXT")
+            if "destination_chat_id" not in columns:
+                c.execute("ALTER TABLE jobs ADD COLUMN destination_chat_id TEXT")
+            c.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
 
     # ---- plumbing -----------------------------------------------------
     @contextmanager
@@ -181,6 +234,8 @@ class Database:
         items: list[dict[str, Any]],
         new_cursor: int | None,
         max_attempts: int,
+        route_id: str | None = None,
+        destination_chat_id: str | None = None,
     ) -> int:
         """Insert jobs and advance the cursor in ONE transaction."""
         now = time.time()
@@ -189,8 +244,8 @@ class Database:
             for item in items:
                 cur = c.execute(
                     """INSERT OR IGNORE INTO jobs(tenant_id, source, source_message_id, kind,
-                       payload, max_attempts, next_run_at, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                       payload, max_attempts, next_run_at, created_at, updated_at, route_id, destination_chat_id)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         tenant_id,
                         source,
@@ -201,12 +256,205 @@ class Database:
                         now,
                         now,
                         now,
+                        route_id,
+                        destination_chat_id,
                     ),
                 )
                 inserted += cur.rowcount
             if new_cursor is not None:
                 self._upsert_cursor(c, tenant_id, source, new_cursor)
         return inserted
+
+    # ---- route management ---------------------------------------------
+    def bootstrap_routes(self, route_specs: list[dict[str, str]]) -> int:
+        """Import legacy tenant routes once. Never overwrite panel-managed routes."""
+        now = time.time()
+        inserted = 0
+        with self._tx() as c:
+            marker = c.execute("SELECT value FROM meta WHERE key='routes_bootstrap_v1'").fetchone()
+            if marker:
+                return 0
+            for spec in route_specs:
+                tenant_id = str(spec["tenant_id"])
+                source = str(spec["source"]).strip()
+                destination = str(spec["destination_chat_id"]).strip()
+                exists = c.execute(
+                    "SELECT 1 FROM routes WHERE tenant_id=? AND source=? AND archived_at IS NULL",
+                    (tenant_id, source),
+                ).fetchone()
+                if exists:
+                    continue
+                route_id = uuid.uuid4().hex
+                c.execute(
+                    "INSERT INTO routes(route_id,tenant_id,source,destination_chat_id,enabled,revision,created_at,updated_at) "
+                    "VALUES (?,?,?,?,1,1,?,?)",
+                    (route_id, tenant_id, source, destination, now, now),
+                )
+                c.execute(
+                    "INSERT INTO route_audit(route_id,action,details,created_at) VALUES (?,?,?,?)",
+                    (route_id, "bootstrap", json.dumps({"source": source, "destination": destination}), now),
+                )
+                inserted += 1
+            c.execute("INSERT INTO meta(key,value) VALUES ('routes_bootstrap_v1','1')")
+        return inserted
+
+    def list_routes(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM routes"
+        if not include_archived:
+            sql += " WHERE archived_at IS NULL"
+        sql += " ORDER BY created_at, route_id"
+        return [dict(row) for row in self._all(sql)]
+
+    def active_routes(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._all(
+            "SELECT * FROM routes WHERE enabled=1 AND archived_at IS NULL ORDER BY tenant_id,source"
+        )]
+
+    def get_route(self, route_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM routes WHERE route_id=? AND archived_at IS NULL", (route_id,))
+        return dict(row) if row else None
+
+    def add_route(self, tenant_id: str, source: str, destination_chat_id: str) -> dict[str, Any]:
+        now = time.time()
+        route_id = uuid.uuid4().hex
+        with self._tx() as c:
+            exists = c.execute(
+                "SELECT 1 FROM routes WHERE tenant_id=? AND source=? AND archived_at IS NULL",
+                (tenant_id, source),
+            ).fetchone()
+            if exists:
+                raise ValueError("برای این منبع در این tenant یک مسیر فعال وجود دارد")
+            c.execute(
+                "INSERT INTO routes(route_id,tenant_id,source,destination_chat_id,enabled,revision,created_at,updated_at) "
+                "VALUES (?,?,?,?,1,1,?,?)",
+                (route_id, tenant_id, source, destination_chat_id, now, now),
+            )
+            c.execute(
+                "INSERT INTO route_audit(route_id,action,details,created_at) VALUES (?,?,?,?)",
+                (route_id, "create", json.dumps({"source": source, "destination": destination_chat_id}), now),
+            )
+        return self.get_route(route_id) or {}
+
+    def set_route_enabled(self, route_id: str, enabled: bool) -> dict[str, Any] | None:
+        now = time.time()
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM routes WHERE route_id=? AND archived_at IS NULL", (route_id,)).fetchone()
+            if row is None:
+                return None
+            c.execute(
+                "UPDATE routes SET enabled=?,revision=revision+1,updated_at=? WHERE route_id=?",
+                (1 if enabled else 0, now, route_id),
+            )
+            c.execute(
+                "INSERT INTO route_audit(route_id,action,details,created_at) VALUES (?,?,?,?)",
+                (route_id, "enable" if enabled else "pause", "{}", now),
+            )
+        return self.get_route(route_id)
+
+    def update_route(self, route_id: str, *, source: str | None = None,
+                     destination_chat_id: str | None = None) -> dict[str, Any] | None:
+        if source is None and destination_chat_id is None:
+            return self.get_route(route_id)
+        now = time.time()
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM routes WHERE route_id=? AND archived_at IS NULL", (route_id,)).fetchone()
+            if row is None:
+                return None
+            new_source = source if source is not None else row["source"]
+            new_dest = destination_chat_id if destination_chat_id is not None else row["destination_chat_id"]
+            conflict = c.execute(
+                "SELECT 1 FROM routes WHERE tenant_id=? AND source=? AND route_id!=? AND archived_at IS NULL",
+                (row["tenant_id"], new_source, route_id),
+            ).fetchone()
+            if conflict:
+                raise ValueError("این منبع از قبل در مسیر فعال دیگری ثبت شده است")
+            c.execute(
+                "UPDATE routes SET source=?,destination_chat_id=?,revision=revision+1,updated_at=? WHERE route_id=?",
+                (new_source, new_dest, now, route_id),
+            )
+            c.execute(
+                "INSERT INTO route_audit(route_id,action,details,created_at) VALUES (?,?,?,?)",
+                (route_id, "update", json.dumps({"source": new_source, "destination": new_dest}), now),
+            )
+        return self.get_route(route_id)
+
+    def archive_route(self, route_id: str) -> bool:
+        now = time.time()
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE routes SET enabled=0,archived_at=?,revision=revision+1,updated_at=? "
+                "WHERE route_id=? AND archived_at IS NULL",
+                (now, now, route_id),
+            )
+            if cur.rowcount:
+                c.execute(
+                    "INSERT INTO route_audit(route_id,action,details,created_at) VALUES (?,?,?,?)",
+                    (route_id, "archive", "{}", now),
+                )
+            return bool(cur.rowcount)
+
+    def get_control_offset(self) -> int:
+        row = self._one("SELECT value FROM meta WHERE key='bale_control_offset'")
+        return int(row["value"]) if row else 0
+
+    def mark_control_update(self, update_id: int) -> None:
+        now = time.time()
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO control_updates(update_id,processed_at) VALUES (?,?)", (update_id, now))
+            c.execute(
+                "INSERT INTO meta(key,value) VALUES ('bale_control_offset',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))",
+                (str(update_id + 1),),
+            )
+
+    def is_control_update_processed(self, update_id: int) -> bool:
+        return self._one("SELECT 1 FROM control_updates WHERE update_id=?", (update_id,)) is not None
+
+    def save_control_user(self, user_id: str, private_chat_id: str) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO control_users(user_id,private_chat_id,updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET private_chat_id=excluded.private_chat_id,updated_at=excluded.updated_at",
+                (user_id, private_chat_id, time.time()),
+            )
+
+    def get_control_user_chat(self, user_id: str) -> str | None:
+        row = self._one("SELECT private_chat_id FROM control_users WHERE user_id=?", (user_id,))
+        return str(row["private_chat_id"]) if row else None
+
+    def save_control_session(self, user_id: str, stage: str, payload: dict[str, Any], ttl: int = 1800) -> None:
+        now = time.time()
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO control_sessions(user_id,stage,payload,expires_at,updated_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET stage=excluded.stage,payload=excluded.payload,"
+                "expires_at=excluded.expires_at,updated_at=excluded.updated_at",
+                (user_id, stage, json.dumps(payload, ensure_ascii=False), now + ttl, now),
+            )
+
+    def get_control_session(self, user_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM control_sessions WHERE user_id=?", (user_id,))
+        if row is None:
+            return None
+        if float(row["expires_at"]) < time.time():
+            self.clear_control_session(user_id)
+            return None
+        return {"stage": row["stage"], "payload": json.loads(row["payload"] or "{}")}
+
+    def clear_control_session(self, user_id: str) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM control_sessions WHERE user_id=?", (user_id,))
+
+    def set_panel_message(self, message_id: str) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO control_panel(key,value) VALUES ('message_id',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(message_id),)
+            )
+
+    def get_panel_message(self) -> str | None:
+        row = self._one("SELECT value FROM control_panel WHERE key='message_id'")
+        return str(row["value"]) if row else None
 
     # ---- claiming & lifecycle ----------------------------------------
     def claim_job(self, owner: str, lease_seconds: float) -> Job | None:

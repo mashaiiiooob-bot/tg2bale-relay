@@ -63,6 +63,7 @@ def cmd_check_config(args: argparse.Namespace) -> int:
         "video_split": {"enabled": s.video_split_enabled, "mode": s.video_split_mode, "target_bytes": s.video_split_target_bytes},
         "telegram_credentials_present": bool(s.tg_api_id and s.tg_api_hash and s.tg_session),
         "run_seconds": s.run_seconds,
+        "bale_control_panel_enabled": s.bale_control_enabled,
     }
     print(json.dumps(report, indent=2))
     problems = []

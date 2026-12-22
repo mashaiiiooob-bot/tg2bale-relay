@@ -98,12 +98,36 @@ class BaleClient:
             raise PermanentError(f"bale error {resp.status_code}: {description}")
         return body
 
-    async def send_message(self, chat_id: str, text: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._call, "sendMessage", {"chat_id": chat_id, "text": text})
+    async def send_message(self, chat_id: str, text: str,
+                           reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+        data: dict[str, Any] = {"chat_id": chat_id, "text": text}
+        if reply_markup is not None:
+            data["reply_markup"] = reply_markup
+        return await asyncio.to_thread(self._call, "sendMessage", data)
 
-    async def edit_message(self, chat_id: str, message_id: str, text: str) -> dict[str, Any]:
-        data = {"chat_id": chat_id, "message_id": int(message_id), "text": text}
+    async def edit_message(self, chat_id: str, message_id: str, text: str,
+                           reply_markup: dict[str, Any] | None = None) -> dict[str, Any]:
+        data: dict[str, Any] = {"chat_id": chat_id, "message_id": int(message_id), "text": text}
+        if reply_markup is not None:
+            data["reply_markup"] = reply_markup
         return await asyncio.to_thread(self._call, "editMessageText", data)
+
+    async def get_updates(self, offset: int = 0, timeout: int = 20) -> list[dict[str, Any]]:
+        body = await asyncio.to_thread(
+            self._call, "getUpdates", {"offset": int(offset), "timeout": max(0, min(int(timeout), 50))}
+        )
+        result = body.get("result", [])
+        return result if isinstance(result, list) else []
+
+    async def answer_callback_query(self, callback_query_id: str, text: str | None = None,
+                                    show_alert: bool = False) -> dict[str, Any]:
+        data: dict[str, Any] = {"callback_query_id": callback_query_id, "show_alert": bool(show_alert)}
+        if text:
+            data["text"] = text[:180]
+        return await asyncio.to_thread(self._call, "answerCallbackQuery", data)
+
+    async def get_chat(self, chat_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._call, "getChat", {"chat_id": chat_id})
 
     async def send_media(self, chat_id: str, path: Path, kind: JobKind, caption: str,
                          spec: MediaSpec | None = None) -> dict[str, Any]:

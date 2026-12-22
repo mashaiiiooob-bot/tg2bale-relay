@@ -38,6 +38,7 @@ Telegram source ──poll──► jobs (SQLite) ──claim──► WorkerPoo
 | `journal.py` | fsync'd per-part upload journal with identity validation |
 | `worker.py` | claim loop, `wait_for` timeouts, retry/backoff, stale cleanup |
 | `service.py`, `health.py`, `cli.py` | orchestration, optional `/healthz`, command line |
+| `control_bot.py` | persistent Bale control panel for live route management |
 
 ### Video pipeline
 
@@ -92,6 +93,7 @@ python -m tg2bale_relay generate-session
 2. Settings → Secrets and variables → Actions → **Secrets**: `TG_API_ID`, `TG_API_HASH`, `TG_SESSION`,
    `TENANTS_JSON`, `BALE_TOKEN` (+ `BALE_TOKEN_B/C`), `STATE_PASSPHRASE` (≥32 random characters).
 3. Optional **Variables**: `RELAY_ENABLED=false` pauses, `RUN_SECONDS`, `WORKERS`, `VIDEO_SPLIT_MODE`, `PART_LABEL`…
+4. For the Bale route panel, add Secret `BALE_CONTROL_TOKEN` and Variables `BALE_CONTROL_CHAT_ID`, `BALE_CONTROL_ADMIN_IDS` (comma-separated numeric user IDs). Add the dedicated control bot as an administrator in the management channel. Each administrator must send `/start` to that bot privately once.
 4. Actions → `relay` → *Run workflow*. Afterwards it runs on the cron schedule.
 
 Each run: install FFmpeg → validate config → restore state → poll/deliver for `RUN_SECONDS` (default 1500) →

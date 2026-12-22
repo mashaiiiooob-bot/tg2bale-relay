@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import Settings, TenantConfig
+from .config import Settings, TenantConfig, normalize_source
 from .db import AsyncDB
 from .errors import ConfigError, TransientError
 from .logging_setup import register_secret
@@ -67,6 +67,7 @@ def classify_message(msg: Any) -> tuple[JobKind, dict[str, Any]] | None:
 class TelegramSource:
     def __init__(self, settings: Settings, db: AsyncDB, tenants: list[TenantConfig]) -> None:
         self.settings, self.db, self.tenants = settings, db, tenants
+        self._tenant_by_id = {tenant.id: tenant for tenant in tenants}
         self.client: Any = None
         self._entities: dict[str, Any] = {}
         register_secret(settings.tg_session)
@@ -97,24 +98,42 @@ class TelegramSource:
         return self._entities[source]
 
     async def poll_once(self) -> int:
-        """Poll every tenant source once; returns number of newly enqueued jobs."""
+        """Poll the current enabled route snapshot; route edits are live."""
         total = 0
-        for tenant in self.tenants:
-            for source in tenant.sources:
-                try:
-                    total += await self._poll_source(tenant, source)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    wait = getattr(exc, "seconds", None)  # telethon FloodWaitError
-                    if isinstance(wait, int) and 0 < wait <= 300:
-                        logger.warning("telegram flood wait %ss", wait)
-                        await asyncio.sleep(wait)
-                    else:
-                        logger.error("poll failed for %s/%s: %s: %s", tenant.id, source, type(exc).__name__, exc)
+        routes = await self.db.active_routes()
+        for route in routes:
+            tenant = self._tenant_by_id.get(str(route["tenant_id"]))
+            if tenant is None:
+                logger.error("route %s references unknown tenant %s", route["route_id"], route["tenant_id"])
+                continue
+            source = str(route["source"])
+            try:
+                total += await self._poll_source(
+                    tenant, source, route_id=str(route["route_id"]),
+                    destination_chat_id=str(route["destination_chat_id"]),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                wait = getattr(exc, "seconds", None)  # telethon FloodWaitError
+                if isinstance(wait, int) and 0 < wait <= 300:
+                    logger.warning("telegram flood wait %ss", wait)
+                    await asyncio.sleep(wait)
+                else:
+                    logger.error("poll failed for %s/%s: %s: %s", tenant.id, source, type(exc).__name__, exc)
         return total
 
-    async def _poll_source(self, tenant: TenantConfig, source: str) -> int:
+    async def validate_source(self, value: str) -> tuple[str, str]:
+        """Resolve a source with the existing authenticated Telethon session."""
+        source = normalize_source(value)
+        entity = await self._entity(source)
+        title = getattr(entity, "title", None) or getattr(entity, "username", None) or source
+        return source, str(title)
+
+    async def _poll_source(
+        self, tenant: TenantConfig, source: str, *, route_id: str | None = None,
+        destination_chat_id: str | None = None,
+    ) -> int:
         entity = await self._entity(source)
         cursor = await self.db.get_cursor(tenant.id, source)
         if cursor is None:
@@ -139,7 +158,10 @@ class TelegramSource:
             items.append({"source_message_id": msg.id, "kind": kind.value, "payload": payload})
         if newest == cursor and not items:
             return 0
-        inserted = await self.db.enqueue_batch(tenant.id, source, items, newest, self.settings.max_attempts)
+        inserted = await self.db.enqueue_batch(
+            tenant.id, source, items, newest, self.settings.max_attempts,
+            route_id=route_id, destination_chat_id=destination_chat_id,
+        )
         if inserted:
             logger.info("enqueued %d job(s) from %s/%s (cursor %d -> %d)", inserted, tenant.id, source, cursor, newest)
         return inserted

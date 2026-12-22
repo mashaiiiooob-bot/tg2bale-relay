@@ -85,6 +85,10 @@ class DeliveryEngine:
         self._ffmpeg_slots = asyncio.Semaphore(settings.video_split_max_concurrent)
 
     # ------------------------------------------------------------ paths
+    @staticmethod
+    def destination(job: Job, rt: TenantRuntime) -> str:
+        return job.destination_chat_id or rt.config.bale.chat_id
+
     def job_dir(self, job: Job) -> Path:
         return self.settings.temp_dir / job.tenant_id / f"job_{job.id}"
 
@@ -121,7 +125,7 @@ class DeliveryEngine:
             raise PermanentError("empty text message")
         done = int(job.payload.get("chunks_done", 0))
         for index in range(done, len(chunks)):
-            await rt.bale.send_message(rt.config.bale.chat_id, chunks[index])
+            await rt.bale.send_message(self.destination(job, rt), chunks[index])
             await self.db.update_payload(job.id, {"chunks_done": index + 1})
 
     # ------------------------------------------------------------ source
@@ -166,6 +170,7 @@ class DeliveryEngine:
 
     async def _deliver_single(self, job: Job, rt: TenantRuntime, spec: MediaSpec, path: Path) -> None:
         cfg = rt.config.bale
+        destination = self.destination(job, rt)
         size = path.stat().st_size
         kind = spec.kind
         if kind == JobKind.PHOTO and size > cfg.photo_max_bytes:
@@ -176,7 +181,7 @@ class DeliveryEngine:
         if size > limit:
             if rt.config.send_unsupported_notice:
                 try:
-                    await rt.bale.send_message(cfg.chat_id, f"⚠️ {spec.file_name or 'file'} is too large to relay ({size} bytes)")
+                    await rt.bale.send_message(destination, f"⚠️ {spec.file_name or 'file'} is too large to relay ({size} bytes)")
                 except RelayError:
                     pass
             raise MediaTooLargeError(f"{kind.value} is {size} bytes, tenant limit {limit}")
@@ -185,26 +190,26 @@ class DeliveryEngine:
         inline_caption = caption if len(caption) <= CAPTION_LIMIT else ""
         if not job.payload.get("media_sent"):
             digest = await asyncio.to_thread(sha256_file, path)
-            if await self.db.get_media_hash(job.tenant_id, cfg.chat_id, digest) is not None:
+            if await self.db.get_media_hash(job.tenant_id, destination, digest) is not None:
                 logger.info("duplicate content, skipping send", extra={"job_id": job.id})
                 self.status.stage(job.id, "♻️ فایل تکراری")
                 job.payload["duplicate"] = True
                 return
             self.status.stage(job.id, f"⬆️ در حال آپلود به بله ({size / MiB:.1f} مگابایت)")
             try:
-                result = await rt.bale.send_media(cfg.chat_id, path, kind, inline_caption, spec)
+                result = await rt.bale.send_media(destination, path, kind, inline_caption, spec)
             except PermanentError as exc:
                 if inline_caption and not isinstance(exc, MediaTooLargeError) and looks_like_caption_error(exc):
-                    result = await rt.bale.send_media(cfg.chat_id, path, kind, "", spec)
+                    result = await rt.bale.send_media(destination, path, kind, "", spec)
                     inline_caption, caption = "", caption
                 else:
                     raise
-            await self.db.store_media_hash(job.tenant_id, cfg.chat_id, digest, extract_message_id(result))
+            await self.db.store_media_hash(job.tenant_id, destination, digest, extract_message_id(result))
             await self.db.update_payload(job.id, {"media_sent": True})
         if caption and not inline_caption:
             for index, chunk in enumerate(split_text(caption)):
                 if index >= int(job.payload.get("caption_chunks_done", 0)):
-                    await rt.bale.send_message(cfg.chat_id, chunk)
+                    await rt.bale.send_message(destination, chunk)
                     await self.db.update_payload(job.id, {"caption_chunks_done": index + 1})
 
     # ------------------------------------------------------------- split
@@ -271,7 +276,7 @@ class DeliveryEngine:
                 "duration_seconds": pinfo.duration_seconds,
             })
         split_id = await self.db.create_split(
-            job_id=job.id, tenant_id=job.tenant_id, destination_chat_id=rt.config.bale.chat_id,
+            job_id=job.id, tenant_id=job.tenant_id, destination_chat_id=self.destination(job, rt),
             title=extract_title(spec.caption, spec.file_name, info), original_caption=spec.caption,
             split_mode=result.mode_used, split_dir=str(split_dir), parts=parts_meta,
         )
@@ -323,7 +328,7 @@ class DeliveryEngine:
             raise PermanentError(f"split {split_id} disappeared")
         total = int(split["total_parts"])
         split_dir = Path(split["split_dir"])
-        chat_id = rt.config.bale.chat_id
+        chat_id = str(split["destination_chat_id"])
         for part in await self.db.get_parts(split_id):
             if part["status"] == "done":
                 continue

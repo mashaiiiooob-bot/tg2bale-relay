@@ -54,6 +54,8 @@ class Job:
     payload: dict[str, Any] = field(default_factory=dict)
     attempts: int = 0
     max_attempts: int = 8
+    route_id: str | None = None
+    destination_chat_id: str | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> "Job":
@@ -66,4 +68,6 @@ class Job:
             payload=json.loads(row["payload"] or "{}"),
             attempts=int(row["attempts"]),
             max_attempts=int(row["max_attempts"]),
+            route_id=row["route_id"] if "route_id" in row.keys() else None,
+            destination_chat_id=row["destination_chat_id"] if "destination_chat_id" in row.keys() else None,
         )

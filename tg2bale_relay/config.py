@@ -104,6 +104,13 @@ class Settings:
     tg_api_id: int | None = field(default=None, repr=False)
     tg_api_hash: str = field(default="", repr=False)
     tg_session: str = field(default="", repr=False)
+    bale_control_token: str = field(default="", repr=False)
+    bale_control_chat_id: str = ""
+    bale_control_admin_ids: tuple[int, ...] = ()
+
+    @property
+    def bale_control_enabled(self) -> bool:
+        return bool(self.bale_control_token and self.bale_control_chat_id and self.bale_control_admin_ids)
 
     @property
     def journal_dir(self) -> Path:
@@ -116,6 +123,19 @@ class Settings:
         temp_dir = Path(env.get("TEMP_DIR") or data_dir / "tmp").expanduser().resolve()
         db_path = Path(env.get("DB_PATH") or data_dir / "relay.sqlite3").expanduser().resolve()
         api_id_raw = (env.get("TG_API_ID") or "").strip()
+        control_admin_raw = (env.get("BALE_CONTROL_ADMIN_IDS") or "").strip()
+        try:
+            control_admin_ids = tuple(dict.fromkeys(
+                int(value.strip()) for value in control_admin_raw.split(",") if value.strip()
+            ))
+        except ValueError as exc:
+            raise ConfigError("BALE_CONTROL_ADMIN_IDS must be comma-separated numeric user IDs") from exc
+        if any(value <= 0 for value in control_admin_ids):
+            raise ConfigError("BALE_CONTROL_ADMIN_IDS must contain positive numeric user IDs")
+        control_token = (env.get("BALE_CONTROL_TOKEN") or "").strip()
+        control_chat = (env.get("BALE_CONTROL_CHAT_ID") or "").strip()
+        if any((control_token, control_chat, control_admin_raw)) and not all((control_token, control_chat, control_admin_ids)):
+            raise ConfigError("configure BALE_CONTROL_TOKEN, BALE_CONTROL_CHAT_ID and BALE_CONTROL_ADMIN_IDS together")
         part_label = env.get("PART_LABEL") or "Part {i}/{n}"
         try:
             part_label.format(i=1, n=2)
@@ -172,6 +192,9 @@ class Settings:
             tg_api_id=int(api_id_raw) if api_id_raw.isdigit() else None,
             tg_api_hash=(env.get("TG_API_HASH") or "").strip(),
             tg_session=(env.get("TG_SESSION") or "").strip(),
+            bale_control_token=control_token,
+            bale_control_chat_id=control_chat,
+            bale_control_admin_ids=control_admin_ids,
         )
         if s.video_split_enabled and s.video_split_target_bytes >= s.bale_video_max_bytes:
             raise ConfigError(
