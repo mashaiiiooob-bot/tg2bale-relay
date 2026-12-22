@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 # Set around a Telegram download so the source can report (done_bytes, total_bytes).
 download_progress: ContextVar[Any] = ContextVar("download_progress", default=None)
+ffmpeg_progress: ContextVar[Any] = ContextVar("ffmpeg_progress", default=None)
 
 
 class _Entry:
@@ -52,7 +53,7 @@ class StatusReporter:
         if entry:
             entry.stage, entry.percent, entry.stage_started = text, None, time.monotonic()
 
-    def progress(self, job_id: int, done: int, total: int) -> None:
+    def progress(self, job_id: int, done: float, total: float) -> None:
         entry = self._jobs.get(job_id)
         if entry and total:
             entry.percent = min(100, int(done * 100 / total))

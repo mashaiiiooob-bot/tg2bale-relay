@@ -17,7 +17,7 @@ from .db import AsyncDB
 from .errors import MediaTooLargeError, PermanentError, RelayError, TransientError, VideoProcessingError
 from .journal import UploadJournal
 from .models import Job, JobKind, MediaSpec
-from .status import StatusReporter, download_progress
+from .status import StatusReporter, download_progress, ffmpeg_progress
 from .video_split import (
     build_part_caption,
     check_disk_space,
@@ -211,7 +211,7 @@ class DeliveryEngine:
     def _effective_target(self, rt: TenantRuntime) -> int:
         s, limit = self.settings, rt.config.bale.video_max_bytes
         scaled = int(s.video_split_target_bytes * limit / s.bale_video_max_bytes)
-        target = min(scaled, int(limit * 0.94))
+        target = min(scaled, int(limit * 0.94), 45_000_000)
         if target < s.video_min_part_bytes:
             raise PermanentError(
                 f"effective split target {target} < VIDEO_MIN_PART_BYTES {s.video_min_part_bytes} "
@@ -242,6 +242,11 @@ class DeliveryEngine:
             size, target, base_parts, info.duration_seconds, s.video_split_mode, extra={"job_id": job.id},
         )
         async with self._ffmpeg_slots:
+            progress_token = ffmpeg_progress.set(
+                lambda done: self.status.progress(
+                    job.id, done, info.duration_seconds or 1.0
+                )
+            )
             try:
                 result = await split_adaptive(
                     input_path=path, output_dir=split_dir, info=info, base_parts=base_parts,
@@ -255,6 +260,8 @@ class DeliveryEngine:
             except BaseException:
                 await asyncio.to_thread(shutil.rmtree, split_dir, True)
                 raise
+            finally:
+                ffmpeg_progress.reset(progress_token)
         parts_meta = []
         for part, pinfo in zip(result.parts, result.infos):
             parts_meta.append({

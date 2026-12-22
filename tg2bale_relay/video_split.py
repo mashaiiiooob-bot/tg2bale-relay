@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import VideoProcessingError
+from .status import ffmpeg_progress
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,7 @@ class SplitResult:
 
 # ---------------------------------------------------------------- subprocess
 async def run_cmd(cmd: list[str], timeout: float) -> tuple[int, str, str]:
-    """Run a subprocess; on timeout OR cancellation kill its whole process group and reap it."""
+    """Run a subprocess while optionally forwarding FFmpeg progress."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.DEVNULL,
@@ -54,15 +55,50 @@ async def run_cmd(cmd: list[str], timeout: float) -> tuple[int, str, str]:
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+
+    report = ffmpeg_progress.get()
+
+    async def read_stdout() -> str:
+        chunks: list[str] = []
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode(errors="replace")
+            chunks.append(line)
+
+            key, sep, value = line.strip().partition("=")
+            if sep and key in ("out_time_us", "out_time_ms") and report:
+                try:
+                    seconds = max(0.0, float(value) / 1_000_000)
+                    report(seconds)
+                except (ValueError, TypeError):
+                    pass
+                except Exception:
+                    logger.debug("FFmpeg progress callback failed", exc_info=True)
+        return "".join(chunks)
+
+    async def read_stderr() -> str:
+        return (await proc.stderr.read()).decode(errors="replace")
+
+    stdout_task = asyncio.create_task(read_stdout())
+    stderr_task = asyncio.create_task(read_stderr())
+
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        await asyncio.wait_for(proc.wait(), timeout=max(1.0, timeout))
+        stdout, stderr = await asyncio.gather(stdout_task, stderr_task)
     except asyncio.TimeoutError:
         await _terminate(proc)
-        raise VideoProcessingError(f"{Path(cmd[0]).name} timed out after {timeout:.0f}s") from None
-    except BaseException:  # includes CancelledError: never orphan ffmpeg
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        raise VideoProcessingError(
+            f"{Path(cmd[0]).name} timed out after {timeout:.0f}s"
+        ) from None
+    except BaseException:
         await _terminate(proc)
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
         raise
-    return proc.returncode or 0, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+
+    return proc.returncode or 0, stdout, stderr
 
 
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
@@ -152,6 +188,7 @@ async def split_stream_copy(
     segment_time = duration / num_parts
     cmd = [
         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-progress", "pipe:1", "-nostats",
         "-i", str(input_path),
         "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
         "-c", "copy",
@@ -200,6 +237,7 @@ async def split_reencode(
         vf = ["-vf", "scale=-2:480"]
     cmd = [
         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-progress", "pipe:1", "-nostats",
         "-i", str(input_path),
         "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
         *vf,
@@ -255,28 +293,34 @@ async def split_once(
     return parts
 
 
-def plan_attempts(mode: str, copy_ok: bool, base_parts: int, max_attempts: int, max_parts: int) -> list[tuple[str, int]]:
-    """Ordered (mode, part_count) attempts.
+def plan_attempts(
+    mode: str, copy_ok: bool, base_parts: int, max_attempts: int, max_parts: int
+) -> list[tuple[str, int]]:
+    """Prefer fast stream-copy attempts; re-encode only as a fallback."""
+    if mode not in {"auto", "copy", "reencode"}:
+        raise ValueError(f"invalid split mode {mode!r}")
+    if mode == "copy" and not copy_ok:
+        raise VideoProcessingError(
+            "VIDEO_SPLIT_MODE=copy but source codecs are not MP4 copy-safe"
+        )
 
-    auto:      copy(n) -> reencode(n) -> reencode(1.25n) -> reencode(1.5n) ...
-    copy:      copy(n) -> copy(1.25n) -> copy(1.5n) ...
-    reencode:  reencode(n) -> reencode(1.25n) -> ...
-    Copy attempts use 8% headroom because keyframe-aligned cuts make part sizes uneven.
-    """
     plan: list[tuple[str, int]] = []
+
+    def add(split_mode: str, factor: float) -> None:
+        count = min(max_parts, max(2, math.ceil(base_parts * factor)))
+        item = (split_mode, count)
+        if item not in plan:
+            plan.append(item)
+
     if mode in ("auto", "copy") and copy_ok:
-        plan.append(("copy", min(max_parts, math.ceil(base_parts * 1.08))))
-    elif mode == "copy":
-        raise VideoProcessingError("VIDEO_SPLIT_MODE=copy but source codecs are not MP4 copy-safe")
-    growth = (1.0, 1.25, 1.5, 2.0, 3.0)
-    follow = "copy" if mode == "copy" else "reencode"
-    for g in growth:
-        n = min(max_parts, max(2, math.ceil(base_parts * g)))
-        if mode == "copy" and g == 1.0:
-            continue
-        entry = (follow, n)
-        if entry not in plan:
-            plan.append(entry)
+        factors = (1.08, 1.35) if mode == "auto" else (1.08, 1.25, 1.5, 2.0, 3.0)
+        for factor in factors:
+            add("copy", factor)
+
+    if mode in ("auto", "reencode"):
+        for factor in (1.0, 1.25, 1.5, 2.0, 3.0):
+            add("reencode", factor)
+
     return plan[:max_attempts]
 
 
@@ -303,6 +347,7 @@ async def split_adaptive(
         remaining = deadline - time.monotonic()
         if remaining < 5:
             break
+        attempt_started = time.monotonic()
         try:
             parts = await split_once(
                 input_path=input_path, output_dir=output_dir, mode=m, num_parts=n,
@@ -310,11 +355,11 @@ async def split_adaptive(
                 timeout=remaining, preset=preset, height=info.height,
             )
             infos = await verify_parts(parts, info.duration_seconds, verify_decode, max(5.0, deadline - time.monotonic()))
-            logger.info("split ok: mode=%s parts=%d attempt=%d/%d", m, len(parts), attempt, len(plan))
+            logger.info("split ok: mode=%s parts=%d attempt=%d/%d elapsed=%.1fs", m, len(parts), attempt, len(plan), time.monotonic() - attempt_started)
             return SplitResult(parts=parts, mode_used=m, num_parts=len(parts), infos=infos)
         except VideoProcessingError as exc:
             last = exc
-            logger.warning("split attempt %d/%d (mode=%s parts=%d) failed: %s", attempt, len(plan), m, n, exc)
+            logger.warning("split attempt %d/%d (mode=%s parts=%d elapsed=%.1fs) failed: %s", attempt, len(plan), m, n, time.monotonic() - attempt_started, exc)
     raise VideoProcessingError(f"adaptive split failed after {len(plan)} planned attempt(s): {last}")
 
 
