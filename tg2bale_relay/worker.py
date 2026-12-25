@@ -41,6 +41,14 @@ def cleanup_temp(temp_dir: Path, max_age: float, active_job_ids: set[int], in_fl
                 removed += 1
         except OSError:
             continue
+    # orphan tenant dirs older than cutoff (best-effort janitor)
+    for path in temp_dir.glob("*"):
+        try:
+            if path.is_dir() and path.stat().st_mtime < cutoff and not any(path.glob("job_*")):
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
     return removed
 
 
@@ -110,6 +118,11 @@ class WorkerPool:
             await self._retry(job, str(exc), exc.retry_after)
         except PermanentError as exc:
             await self.db.fail_job(job.id, str(exc))
+            await self.db.add_audit(
+                level="error", code="job_permanent_failure", detail=str(exc),
+                tenant_id=job.tenant_id, source=job.source,
+                source_message_id=job.source_message_id, job_id=job.id,
+            )
             status.finish(job.id, f"❌ ناموفق: {exc}")
             await self.engine.discard(job)
             logger.error("job failed permanently: %s", exc, extra=extra)
@@ -120,9 +133,28 @@ class WorkerPool:
             self.in_flight.discard(job.id)
 
     async def _retry(self, job: Job, error: str, retry_after: float | None) -> None:
+        # Poison-job parking: a dead-letter job stays visible but cannot block its source forever.
+        if self.settings.park_after_attempts > 0 and job.attempts >= self.settings.park_after_attempts:
+            await self.db.park_job(job.id, error)
+            await self.db.add_audit(
+                level="error", code="job_parked",
+                detail=f"parked after {job.attempts} attempts: {error}",
+                tenant_id=job.tenant_id, source=job.source,
+                source_message_id=job.source_message_id, job_id=job.id,
+            )
+            await self.engine.discard(job)
+            self.engine.status.finish(job.id, f"🗑 متوقف و آرشیو شد: {error}")
+            logger.error("job parked after %d attempts: %s", job.attempts, error, extra={"job_id": job.id})
+            return
         delay = max(retry_after or 0, backoff_delay(job.attempts, self.settings.retry_base_seconds, self.settings.retry_max_seconds))
         status = await self.db.retry_job(job.id, error, delay)
         if status == "failed":
+            await self.db.add_audit(
+                level="error", code="job_failed",
+                detail=f"exhausted {job.max_attempts} attempts: {error}",
+                tenant_id=job.tenant_id, source=job.source,
+                source_message_id=job.source_message_id, job_id=job.id,
+            )
             await self.engine.discard(job)
             self.engine.status.finish(job.id, f"❌ ناموفق بعد از چند تلاش: {error}")
             logger.error("job exhausted %d attempts: %s", job.max_attempts, error, extra={"job_id": job.id})

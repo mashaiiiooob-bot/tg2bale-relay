@@ -8,15 +8,20 @@ No code or files from any other project are required.
 
 ## Delivery guarantees (read this first)
 
-* **At-least-once, not exactly-once.** Bale's Bot API has no idempotency key. If a request times out or the
-  process dies after Bale accepted a message but before we record it, the message is ambiguous.
-* `AMBIGUOUS_POLICY=resend` (default) resends such a part (possible **duplicate**); `skip` assumes it was
-  delivered (possible **missing part**). Duplicates are logged as WARNING.
-* Windows where duplicates can occur: crash/timeout during an upload; restoring an *older* state snapshot
-  (Actions); a split that cannot be rebuilt identically after parts were already delivered; single text/media
-  messages that crash between Bale's reply and the database commit.
-* Telegram → queue is loss-free: jobs and the per-source cursor are committed in one transaction.
-* Order is preserved **per (tenant, source)**: a later message waits for earlier ones (including their retries).
+* **At-least-once, not exactly-once.** Bale's Bot API has no idempotency key. Per-job/per-chunk/per-part
+  delivery state and an fsync'd delivery journal narrow the ambiguous window, but a request that times out
+  or a crash between Bale's reply and the database commit can still be ambiguous.
+* `AMBIGUOUS_POLICY=resend` (default) resends ambiguous sends (possible **duplicate**); `skip` assumes delivery
+  (possible **missing item**). Ambiguous, aged-out, unsupported, duplicate-suppressed and poison-job events are
+  written to the `audit_events` DB table and shown in `status`.
+* Remaining duplicate windows: crash/timeout during an upload; restoring an *older* state snapshot (Actions);
+  a split that cannot be rebuilt identically after parts were already delivered.
+* Telegram → queue is loss-free: jobs, skips and the per-source cursor are committed in one transaction.
+  `MAX_MESSAGE_AGE_HOURS=0` (default) never silently discards old backlog; when >0 aged-out messages are
+  recorded as auditable `unsupported` jobs (reason `older_than_MAX_MESSAGE_AGE_HOURS`).
+* Order is preserved **per (tenant, source)**. With `PARK_AFTER_ATTEMPTS>0`, poison jobs are parked as
+  operator-visible dead letters so they cannot block later messages forever (`retry-failed --include-parked`
+  revives them).
 
 ## Architecture
 
@@ -30,14 +35,15 @@ Telegram source ──poll──► jobs (SQLite) ──claim──► WorkerPoo
 | Module | Role |
 |---|---|
 | `config.py` | env + tenants parsing, validation, secret-safe reprs |
-| `db.py` | transactional queue, cursors, dedup ledger, split/part tables, online snapshot |
-| `telegram_source.py` | Telethon polling, message classification, download (lazy import) |
+| `db.py` | transactional queue, cursors, dedup ledger, split/part tables, audit events, online snapshot, additive migrations |
+| `ingest.py` | concurrent per-source ingestion, atomic cursor/skip ledger, album buffering, aged-out handling |
+| `telegram_source.py` | Telethon polling with per-call timeouts, message classification, bounded download (lazy import) |
 | `bale.py` | Bale client, error classification (`maybe_delivered`), token redaction |
-| `video_split.py` | ffprobe, stream-copy / re-encode, adaptive retries, verification, captions |
-| `delivery.py` | single/split delivery, recovery, journal validation |
-| `journal.py` | fsync'd per-part upload journal with identity validation |
-| `worker.py` | claim loop, `wait_for` timeouts, retry/backoff, stale cleanup |
-| `service.py`, `health.py`, `cli.py` | orchestration, optional `/healthz`, command line |
+| `video_split.py` | ffprobe, MP4 remux, stream-copy / re-encode, adaptive retries, verification, captions |
+| `delivery.py` | text, single media, album and split delivery, recovery, journal validation |
+| `journal.py` | fsync'd per-part and per-delivery journals with identity validation |
+| `worker.py` | claim loop, `wait_for` timeouts, retry/backoff, parking, stale cleanup |
+| `service.py`, `health.py`, `cli.py` | orchestration, optional token-protected `/healthz`, command line |
 | `control_bot.py` | persistent Bale control panel for live route management |
 
 ### Video pipeline
@@ -56,9 +62,11 @@ Telegram source ──poll──► jobs (SQLite) ──claim──► WorkerPoo
 ### Recovery
 
 * Startup: jobs left `processing` return to `pending`; expired leases are recovered every minute.
-* Before each upload the part is journaled `sending` (file + DB), after the Bale reply `sent`. On resume a
-  `sent` journal record repairs a DB that is behind. Records are trusted only if tenant, job, split uid, part
-  index, filename, size and SHA-256 all match; otherwise ignored.
+* Before each upload (split parts, text chunks, captions, single media, album items) the delivery is journaled
+  `sending` (fsync'd), after the Bale reply `sent`. On resume a `sent` journal record repairs a DB that is
+  behind. Records are trusted only if tenant, job, phase, index, destination and content fingerprint all match;
+  otherwise ignored. Content-hash dedup is recorded only after the media **and** its caption have been delivered,
+  within `CONTENT_DEDUP_WINDOW_SECONDS`, so reposts and caption resumes are not suppressed.
 * Split files missing (new runner): the source is re-downloaded and re-split with the **stored plan**. If the
   rebuilt parts are byte-identical (stream copy normally is) delivery continues; otherwise the job restarts from
   scratch and already-delivered parts are duplicated (logged).
@@ -71,8 +79,10 @@ Tenant tokens are **never** stored in the JSON: `bale.token_env` names the envir
 In Actions, tenants come from the `TENANTS_JSON` secret; extra tokens use `BALE_TOKEN_B`, `BALE_TOKEN_C`
 (add more to the workflow's `env:` blocks if needed).
 
-Get a Telegram session once, locally: `python -m tg2bale_relay generate-session`.
-**The session string is full access to your Telegram account.** Treat it like a password.
+Get a Telegram session once, locally: `python -m tg2bale_relay generate-session --output /secure/path/session.txt`
+(file is written with mode `0600`). **The session string is full access to your Telegram account.** Treat it like a
+password; avoid printing it to stdout or shell history. Set `HEALTH_TOKEN` before exposing `HEALTH_PORT` beyond
+localhost, and pass it as `X-Health-Token` or `Authorization: Bearer <token>` to `/healthz`.
 
 ## CLI
 
@@ -80,11 +90,11 @@ Get a Telegram session once, locally: `python -m tg2bale_relay generate-session`
 python -m tg2bale_relay check-config          # validate env/tenants/ffmpeg (no network)
 python -m tg2bale_relay run [--run-seconds N] # poll + deliver, then drain and exit
 python -m tg2bale_relay status                # queue counts, recent failures, integrity check
-python -m tg2bale_relay retry-failed [--tenant ID]
+python -m tg2bale_relay retry-failed [--tenant ID] [--include-parked]
 python -m tg2bale_relay probe video.mp4
 python -m tg2bale_relay smoke-bale TENANT [--send]
 python -m tg2bale_relay snapshot --out s.tar.gz | restore --in s.tar.gz [--force]
-python -m tg2bale_relay generate-session
+python -m tg2bale_relay generate-session [--output FILE]
 ```
 
 ## Deploying on GitHub Actions
@@ -96,15 +106,18 @@ python -m tg2bale_relay generate-session
 4. For the Bale route panel, add Secret `BALE_CONTROL_TOKEN` and Variables `BALE_CONTROL_CHAT_ID`, `BALE_CONTROL_ADMIN_IDS` (comma-separated numeric user IDs). Add the dedicated control bot as an administrator in the management channel. Each administrator must send `/start` to that bot privately once.
 4. Actions → `relay` → *Run workflow*. Afterwards it runs on the cron schedule.
 
-Each run: install FFmpeg → validate config → restore state → poll/deliver for `RUN_SECONDS` (default 1500) →
-drain up to `DRAIN_SECONDS` → save state. A background loop also saves state every 2 minutes.
+Each run: install FFmpeg → validate config → restore state → poll/deliver for `RUN_SECONDS` (default 20400) →
+drain up to `DRAIN_SECONDS` → save state. A background loop also saves state every 60 seconds (residual replay
+window on an ephemeral runner; an always-on host with durable disk is the only way to eliminate it). The workflow has
+only `contents: write` permission and **no self-dispatch loop**: runs are bounded by the cron schedule and
+`RELAY_ENABLED`/`RUN_SECONDS`.
 
 ### What GitHub Actions can and cannot do
 
 * **Not 24/7.** Runs are bounded (≤45 min here, hard cap 6 h) and scheduled; cron can be delayed or skipped and
   runs never overlap (`concurrency`). Expect latency of tens of minutes and gaps. Telegram history is polled
-  from the saved cursor, so gaps delay delivery rather than lose it (messages older than
-  `MAX_MESSAGE_AGE_HOURS` are skipped).
+  from the saved cursor, so gaps delay delivery rather than lose it. `MAX_MESSAGE_AGE_HOURS=0` by default;
+  when set, aged-out messages are recorded in `audit_events` instead of silently dropped.
 * **Ephemeral disk.** Everything under the runner is lost. Only the SQLite snapshot + journal survive, as one
   AES-256-CBC (PBKDF2, 200k iterations) encrypted file on the orphan `state` branch (force-pushed, no history).
   Split parts are not persisted; they are rebuilt (see Recovery).
@@ -143,5 +156,5 @@ tested only through message classification; it has **not** been exercised agains
 ## Security notes
 
 Secrets only via environment/GitHub Secrets; tokens, session and API hash are redacted from logs, including
-Bale URLs inside exception text. `tenants.json`, `.env`, `data/` are git-ignored. Tenant ids are restricted to
-`[A-Za-z0-9_-]` because they become directory names. No license file is included; add one before publishing.
+Bale URLs inside exception text. `tenants.json`, `.env`, `data/` are git-ignored and excluded from Docker builds (`.dockerignore`). Tenant ids are
+restricted to `[A-Za-z0-9_-]` because they become directory names. Licensed under the MIT License (see `LICENSE`).

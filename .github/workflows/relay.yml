@@ -13,7 +13,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: tg2bale-relay
@@ -39,7 +38,11 @@ jobs:
       PART_LABEL: ${{ vars.PART_LABEL || 'Part {i}/{n}' }}
       MAX_MESSAGE_AGE_HOURS: ${{ vars.MAX_MESSAGE_AGE_HOURS || '0' }}
       AMBIGUOUS_POLICY: ${{ vars.AMBIGUOUS_POLICY || 'resend' }}
-      CONTENT_DEDUP: ${{ vars.CONTENT_DEDUP || 'false' }}
+      CONTENT_DEDUP: ${{ vars.CONTENT_DEDUP || 'true' }}
+      CONTENT_DEDUP_WINDOW_SECONDS: ${{ vars.CONTENT_DEDUP_WINDOW_SECONDS || '3600' }}
+      TELEGRAM_CALL_TIMEOUT: ${{ vars.TELEGRAM_CALL_TIMEOUT || '120' }}
+      ALBUM_BUFFER_SECONDS: ${{ vars.ALBUM_BUFFER_SECONDS || '2' }}
+      PARK_AFTER_ATTEMPTS: ${{ vars.PARK_AFTER_ATTEMPTS || '0' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -121,12 +124,13 @@ jobs:
           BALE_CONTROL_TOKEN: ${{ secrets.BALE_CONTROL_TOKEN }}
           BALE_CONTROL_CHAT_ID: ${{ vars.BALE_CONTROL_CHAT_ID }}
           BALE_CONTROL_ADMIN_IDS: ${{ vars.BALE_CONTROL_ADMIN_IDS }}
+          HEALTH_TOKEN: ${{ secrets.HEALTH_TOKEN }}
         run: |
           set -e
           save_lock="$RUNNER_TEMP/tg2bale-state-save.lock"
 
           (
-            while sleep 120; do
+            while sleep 60; do
               flock -x "$save_lock" bash scripts/state_save.sh \
                 || echo "::warning::Periodic state save failed"
             done
@@ -162,18 +166,5 @@ jobs:
         run: |
           flock -x "$RUNNER_TEMP/tg2bale-state-save.lock" bash scripts/state_save.sh
 
-      - name: Queue next relay cycle
-        if: ${{ !cancelled() && steps.save_state.conclusion == 'success' && steps.relay.conclusion != 'skipped' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          curl --fail-with-body --silent --show-error \
-            --retry 4 --retry-all-errors --retry-delay 5 \
-            --connect-timeout 20 --max-time 60 \
-            -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/relay.yml/dispatches" \
-            -d '{"ref":"main","inputs":{"run_seconds":"20400"}}'
-          echo "::notice::Next relay cycle queued"
+      # No self-dispatch loop: only the bounded cron schedule and manual workflow_dispatch
+      # start relay runs (see RELAY_ENABLED and RUN_SECONDS), avoiding runaway automation.

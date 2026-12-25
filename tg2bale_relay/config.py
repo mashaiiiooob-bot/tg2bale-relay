@@ -84,6 +84,10 @@ class Settings:
     backfill_limit: int
     max_download_bytes: int
     ambiguous_policy: str
+    telegram_call_timeout: float
+    album_buffer_seconds: float
+    park_after_attempts: int
+    content_dedup_window_seconds: int
     # video splitting
     video_split_enabled: bool
     bale_video_max_bytes: int
@@ -107,6 +111,7 @@ class Settings:
     bale_control_token: str = field(default="", repr=False)
     bale_control_chat_id: str = ""
     bale_control_admin_ids: tuple[int, ...] = ()
+    health_token: str = field(default="", repr=False, compare=False)
 
     @property
     def bale_control_enabled(self) -> bool:
@@ -169,6 +174,10 @@ class Settings:
             backfill_limit=_int(env, "BACKFILL_LIMIT", 0, 0),
             max_download_bytes=_int(env, "MAX_DOWNLOAD_BYTES", 2048 * MiB, MiB),
             ambiguous_policy=_choice(env, "AMBIGUOUS_POLICY", "resend", {"resend", "skip"}),
+            telegram_call_timeout=_float(env, "TELEGRAM_CALL_TIMEOUT", 120.0, 5.0),
+            album_buffer_seconds=_float(env, "ALBUM_BUFFER_SECONDS", 2.0, 0.0),
+            park_after_attempts=_int(env, "PARK_AFTER_ATTEMPTS", 0, 0),
+            content_dedup_window_seconds=_int(env, "CONTENT_DEDUP_WINDOW_SECONDS", 3600, 0),
             video_split_enabled=_bool(env, "VIDEO_SPLIT_ENABLED", True),
             bale_video_max_bytes=_int(env, "BALE_VIDEO_MAX_BYTES", 50 * MiB, 1024),
             bale_file_max_bytes=_int(env, "BALE_FILE_MAX_BYTES", 50 * MiB, 1024),
@@ -195,12 +204,16 @@ class Settings:
             bale_control_token=control_token,
             bale_control_chat_id=control_chat,
             bale_control_admin_ids=control_admin_ids,
+            health_token=(env.get("HEALTH_TOKEN") or "").strip(),
         )
         if s.video_split_enabled and s.video_split_target_bytes >= s.bale_video_max_bytes:
             raise ConfigError(
                 "VIDEO_SPLIT_TARGET_BYTES must be smaller than BALE_VIDEO_MAX_BYTES "
                 f"({s.video_split_target_bytes} >= {s.bale_video_max_bytes})"
             )
+        loopback = {"127.0.0.1", "::1", "localhost"}
+        if s.health_port > 0 and s.health_host.lower() not in loopback and not s.health_token:
+            raise ConfigError("HEALTH_TOKEN is required when exposing HEALTH_PORT on a non-loopback HEALTH_HOST")
         return s
 
     def require_telegram(self) -> None:

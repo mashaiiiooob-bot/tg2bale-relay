@@ -78,7 +78,8 @@ async def run_service(settings: Settings, tenants: list[TenantConfig], source_fa
                 await control_bot.stop()
                 control_bot = None
         health = await start_health_server(
-            settings.health_host, settings.health_port, lambda: build_status(adb, settings, started)
+            settings.health_host, settings.health_port,
+            lambda: build_status(adb, settings, started), token=settings.health_token,
         )
         pool.start()
         if workflow_status is not None:

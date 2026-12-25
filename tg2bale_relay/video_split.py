@@ -190,7 +190,7 @@ async def split_stream_copy(
         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-progress", "pipe:1", "-nostats",
         "-i", str(input_path),
-        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn",
         "-c", "copy",
         "-f", "segment", "-segment_time", f"{segment_time:.3f}",
         "-segment_format", "mp4", "-segment_format_options", "movflags=+faststart",
@@ -239,7 +239,7 @@ async def split_reencode(
         "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-progress", "pipe:1", "-nostats",
         "-i", str(input_path),
-        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn",
         *vf,
         "-c:v", "libx264", "-preset", preset, "-pix_fmt", "yuv420p",
         "-b:v", f"{v_kbps}k", "-maxrate", f"{int(v_kbps * 1.1)}k", "-bufsize", f"{v_kbps}k",
@@ -440,3 +440,33 @@ def extract_title(caption: str | None, file_name: str | None, info: VideoInfo | 
         if cleaned := clean(c):
             return cleaned
     return "Video"
+
+
+async def remux_to_mp4(input_path: Path, output_dir: Path, timeout: float = 600.0) -> Path:
+    """Normalise a non-MP4 video to MP4 (stream copy, transcode fallback) so it can be
+    delivered as video or split instead of being downgraded to a document that fails size limits.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out = output_dir / (input_path.stem[:100] + ".mp4")
+    out.unlink(missing_ok=True)
+    common = [
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?", "-dn", "-sn",
+    ]
+    code, _o, err = await run_cmd(
+        [*common, "-c", "copy", "-movflags", "+faststart", str(out)], timeout
+    )
+    if code != 0 or not out.is_file() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        code2, _o2, err2 = await run_cmd(
+            [*common, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)],
+            timeout,
+        )
+        if code2 != 0 or not out.is_file() or out.stat().st_size == 0:
+            raise VideoProcessingError(f"remux/transcode to mp4 failed: {(err or err2)[:400]}")
+    info = await probe_video(out, min(timeout, 120))
+    if not info.has_video or not info.duration_seconds:
+        out.unlink(missing_ok=True)
+        raise VideoProcessingError("remuxed mp4 has no usable video stream")
+    return out

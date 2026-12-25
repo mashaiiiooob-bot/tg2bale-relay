@@ -7,7 +7,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY tg2bale_relay ./tg2bale_relay
-COPY config ./config
+COPY config/tenants.example.json ./config/tenants.example.json
 USER relay
 ENV DATA_DIR=/data
 VOLUME ["/data"]

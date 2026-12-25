@@ -284,7 +284,8 @@ class BaleControlBot:
             counts = await self.db.status_counts()
             await self.client.send_message(chat_id,
                 f"📊 وضعیت رله\\nمسیرها: {len(routes)} | فعال: {sum(bool(r['enabled']) for r in routes)}\\n"
-                f"صف: {counts.get('pending',0)} | پردازش: {counts.get('processing',0)} | ناموفق: {counts.get('failed',0)}")
+                f"صف: {counts.get('pending',0)} | پردازش: {counts.get('processing',0)} | ناموفق: {counts.get('failed',0)}"
+                f" | آرشیو: {counts.get('parked',0)}")
             return
         if cmd == "/retry":
             if len(args) > 1:
@@ -593,7 +594,7 @@ class BaleControlBot:
                     f"🔀 مسیرها: {len(routes)}\n"
                     f"✅ فعال: {active} | ⏸ متوقف: {paused}\n\n"
                     f"📥 صف: {counts.get('pending', 0)} | ⚙️ درحال پردازش: {counts.get('processing', 0)}\n"
-                    f"❌ ناموفق: {counts.get('failed', 0)}\n\n"
+                    f"❌ ناموفق: {counts.get('failed', 0)} | 🗄 آرشیو: {counts.get('parked', 0)}\n\n"
                     "برای مدیریت هر اتصال، «مدیریت مسیرها» را انتخاب کن."
                 )
                 markup = {"inline_keyboard": [
