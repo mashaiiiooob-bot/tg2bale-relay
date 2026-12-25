@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import shutil
 import time
@@ -22,27 +23,52 @@ async def build_status(db: Any, settings: Any, started: float) -> dict[str, Any]
     }
 
 
-async def start_health_server(host: str, port: int, status_fn: StatusFn) -> asyncio.AbstractServer | None:
+async def start_health_server(
+    host: str, port: int, status_fn: StatusFn, *, token: str = ""
+) -> asyncio.AbstractServer | None:
     if port <= 0:
         return None
+
+    def _write(writer: asyncio.StreamWriter, body: bytes, code: str) -> None:
+        writer.write(
+            f"HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+            + body
+        )
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             line = await asyncio.wait_for(reader.readline(), timeout=5)
-            while (await asyncio.wait_for(reader.readline(), timeout=5)) not in (b"\r\n", b"\n", b""):
-                pass
-            path = line.split(b" ")[1].decode() if line.count(b" ") >= 2 else "/"
+            headers: dict[str, str] = {}
+            while True:
+                raw = await asyncio.wait_for(reader.readline(), timeout=5)
+                if raw in (b"\r\n", b"\n", b""):
+                    break
+                if b":" in raw:
+                    k, v = raw.split(b":", 1)
+                    headers[k.decode(errors="ignore").strip().lower()] = v.decode(errors="ignore").strip()
+            path = line.split(b" ")[1].decode(errors="ignore") if line.count(b" ") >= 2 else "/"
+            if token:
+                provided = headers.get("x-health-token", "")
+                auth = headers.get("authorization", "")
+                if auth.lower().startswith("bearer "):
+                    provided = auth[7:].strip() or provided
+                if not hmac.compare_digest(provided, token):
+                    _write(writer, b'{"error":"unauthorized"}', "401 Unauthorized")
+                    await writer.drain()
+                    return
             if path in ("/healthz", "/readyz", "/"):
-                body, code = json.dumps(await status_fn()).encode(), "200 OK"
+                _write(writer, json.dumps(await status_fn()).encode(), "200 OK")
             else:
-                body, code = b'{"error":"not found"}', "404 Not Found"
-            writer.write(
-                f"HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
-            )
+                _write(writer, b'{"error":"not found"}', "404 Not Found")
             await writer.drain()
         except Exception:
             pass
         finally:
-            writer.close()
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
 
+    # Security default: caller passes settings.health_host (localhost unless explicitly exposed).
     return await asyncio.start_server(handle, host, port)

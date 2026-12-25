@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -28,6 +29,7 @@ def _settings() -> Settings:
     configure_logging(s.log_level, s.log_json)
     register_secret(s.tg_session)
     register_secret(s.tg_api_hash)
+    register_secret(s.health_token)
     return s
 
 
@@ -88,8 +90,18 @@ def cmd_status(args: argparse.Namespace) -> int:
             "SELECT id, tenant_id, source, source_message_id, attempts, substr(last_error,1,160) AS err "
             "FROM jobs WHERE status='failed' ORDER BY id DESC LIMIT 10"
         )
-        print(json.dumps({"jobs": db.status_counts(), "recent_failed": [dict(r) for r in failed],
-                          "sources": source_report(db), "integrity": db.integrity_check()}, indent=2))
+        parked = db._all(
+            "SELECT id, tenant_id, source, source_message_id, attempts, substr(last_error,1,160) AS err "
+            "FROM jobs WHERE status='parked' ORDER BY id DESC LIMIT 10"
+        )
+        print(json.dumps({
+            "jobs": db.status_counts(),
+            "recent_failed": [dict(r) for r in failed],
+            "recent_parked": [dict(r) for r in parked],
+            "recent_audit": db.recent_audit(20),
+            "sources": source_report(db),
+            "integrity": db.integrity_check(),
+        }, indent=2))
     finally:
         db.close()
     return 0
@@ -99,7 +111,9 @@ def cmd_retry_failed(args: argparse.Namespace) -> int:
     s = _settings()
     db = Database(s.db_path)
     try:
-        print(f"requeued {db.requeue_failed(args.tenant)} job(s)")
+        n = db.requeue_failed(args.tenant)
+        n += db.requeue_parked(args.tenant) if getattr(args, "include_parked", False) else 0
+        print(f"requeued {n} job(s)")
     finally:
         db.close()
     return 0
@@ -209,8 +223,22 @@ def cmd_generate_session(args: argparse.Namespace) -> int:
             return client.session.save()
 
     session = asyncio.run(go())
-    print("\nStore the following ONLY as the GitHub secret TG_SESSION. It grants full access to your account.\n")
-    print(session)
+    out = getattr(args, "output", None)
+    msg = "Store the session ONLY as secret TG_SESSION. It grants full access to your Telegram account."
+    if out:
+        path = Path(out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(session + "\n", encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        print(msg)
+        print(f"Session written to: {path}")
+    else:
+        print("\n" + msg)
+        print("WARNING: session is sensitive; prefer --output /secure/path and avoid shell history/log capture.\n")
+        print(session)
     return 0
 
 
@@ -227,6 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="queue counts and recent failures").set_defaults(fn=cmd_status)
     rf = sub.add_parser("retry-failed", help="requeue failed jobs")
     rf.add_argument("--tenant")
+    rf.add_argument("--include-parked", action="store_true", help="also requeue parked poison jobs")
     rf.set_defaults(fn=cmd_retry_failed)
     sn = sub.add_parser("snapshot", help="write a consistent state archive (db + journal)")
     sn.add_argument("--out", required=True)
@@ -242,7 +271,9 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("tenant")
     sm.add_argument("--send", action="store_true")
     sm.set_defaults(fn=cmd_smoke_bale)
-    sub.add_parser("generate-session", help="interactive Telegram login; prints a session string").set_defaults(fn=cmd_generate_session)
+    gs = sub.add_parser("generate-session", help="interactive Telegram login; prints a session string (prefer --output)")
+    gs.add_argument("--output", help="write session string to file (chmod 600) instead of stdout")
+    gs.set_defaults(fn=cmd_generate_session)
     return p
 
 

@@ -143,6 +143,15 @@ class BaleClient:
                 value = getattr(spec, key)
                 if value:
                     data[key] = int(value)
+            # Best-effort hint for Telegram video notes (Bale may ignore unknown fields).
+            if getattr(spec, "is_video_note", False):
+                data["supports_streaming"] = True
+        if kind == JobKind.AUDIO and spec is not None:
+            if spec.duration:
+                data["duration"] = int(spec.duration)
+            # Best-effort hint to preserve voice-message semantics.
+            if getattr(spec, "is_voice", False):
+                data["title"] = spec.file_name or "voice"
         mime = (spec.mime_type if spec and spec.mime_type else None) or mimetypes.guess_type(path.name)[0]
         return await asyncio.to_thread(self._call, method, data, path, field, mime)
 

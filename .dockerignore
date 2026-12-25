@@ -1,0 +1,14 @@
+.git
+.github
+__pycache__
+*.pyc
+.venv
+.env
+data
+*.sqlite3*
+*.session
+config/tenants.json
+state-work
+tests/__pycache__
+*.bak
+*.bak2

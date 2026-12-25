@@ -2,6 +2,8 @@
 
 Invariant: a source cursor only advances in the same SQLite transaction that records
 every message up to it, either as a job or in the ``ingest_skips`` ledger.
+Albums (``grouped_id``) are buffered without advancing the cursor past their first
+member, so a crash/restart never delivers a partial album or loses a member.
 """
 
 from __future__ import annotations
@@ -112,7 +114,10 @@ def sync_config_routes(db: Any, tenants: list[Any]) -> int:
 
 
 def requeue_exhausted(db: Any) -> int:
-    """Jobs that ran out of retries (e.g. a long outage) get one more attempt each hour, for 7 days."""
+    """Jobs that ran out of retries (e.g. a long outage) get one more attempt each hour, for 7 days.
+
+    Parked poison jobs are never requeued by maintenance; only an operator can revive them.
+    """
     now = time.time()
     with db._tx() as c:
         return c.execute(
@@ -131,6 +136,8 @@ def report(db: Any) -> list[dict[str, Any]]:
                 AND j.status IN ('pending','processing')) AS pending,
              (SELECT COUNT(*) FROM jobs j WHERE j.tenant_id=r.tenant_id AND j.source=r.source
                 AND j.status='failed') AS failed,
+             (SELECT COUNT(*) FROM jobs j WHERE j.tenant_id=r.tenant_id AND j.source=r.source
+                AND j.status='parked') AS parked,
              (SELECT COUNT(*) FROM ingest_skips k WHERE k.tenant_id=r.tenant_id AND k.source=r.source) AS skipped
            FROM routes r
            LEFT JOIN cursors cu ON cu.tenant_id=r.tenant_id AND cu.source=r.source
@@ -161,6 +168,7 @@ def format_report(rows: list[dict[str, Any]]) -> str:
         block = (f"📥 {r['source']} [{r['tenant_id']}] — {r['state']}\n"
                  f"last ok: {age} | cursor: {r['cursor']} | last seen: {r['last_seen_id']}\n"
                  f"found: {r['discovered'] or 0} | pending: {r['pending']} | failed: {r['failed']}"
+                 f" | parked: {r.get('parked') or 0}"
                  f" | skipped: {r['skipped']} | backlog≈{r['backlog'] or 0}")
         if r["last_error"]:
             block += f"\nerror: {r['last_error'][:160]}"
@@ -179,6 +187,8 @@ class Ingestor:
         self.inserted = 0
         self.ready = False
         self.maintained = 0.0
+        # Active album buffers: (tenant_id, source, grouped_id) -> buffer
+        self.albums: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     @property
     def db(self) -> Any:
@@ -191,7 +201,7 @@ class Ingestor:
         client = self.src.client
         if hasattr(client, "is_connected") and not client.is_connected():
             logger.warning("telegram disconnected; reconnecting")
-            await client.connect()
+            await asyncio.wait_for(client.connect(), timeout=self.src.settings.telegram_call_timeout)
         if not self.ready:
             await self._run(ensure_schema, self.db)
             await self._run(sync_config_routes, self.db, self.src.tenants)
@@ -222,6 +232,8 @@ class Ingestor:
             task.cancel()
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
         self.tasks.clear()
+        # Do NOT flush buffered albums on shutdown: leaving the cursor before the album
+        # lets the next run re-read it in full and deliver a complete album.
 
     async def _guarded(self, tenant: Any, route: dict[str, Any]) -> None:
         source = str(route["source"])
@@ -252,66 +264,143 @@ class Ingestor:
     async def _baseline(self, entity: Any, route: dict[str, Any]) -> int:
         """Starting cursor for a source that has none."""
         backfill = self.src.settings.backfill_limit
+        timeout = self.src.settings.telegram_call_timeout
         if backfill:
-            latest = await self.src.client.get_messages(entity, limit=1)
+            latest = await asyncio.wait_for(
+                self.src.client.get_messages(entity, limit=1), timeout=timeout
+            )
             return max(0, (latest[0].id if latest else 0) - backfill)
         # last message posted BEFORE the route existed: nothing sent after adding it is missed
         created = datetime.fromtimestamp(route["created_at"], tz=timezone.utc)
-        before = await self.src.client.get_messages(entity, limit=1, offset_date=created)
+        before = await asyncio.wait_for(
+            self.src.client.get_messages(entity, limit=1, offset_date=created), timeout=timeout
+        )
         return before[0].id if before else 0
 
     def _decide(self, msg: Any, tenant: Any) -> tuple[dict[str, Any] | None, str | None]:
-        """(job item or None, skip reason or None)."""
+        """(job item or None, skip reason or None).
+
+        Unsupported and aged-out messages become auditable UNSUPPORTED jobs (and skip
+        ledger entries) instead of being silently discarded while the cursor advances.
+        """
         def job(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
             return {"source_message_id": msg.id, "kind": kind, "payload": payload}
 
+        def audit(reason: str, text: str = "") -> dict[str, Any]:
+            return job("unsupported", {
+                "reason": reason, "text": text[:200],
+                "source_message_id": msg.id,
+                "message_date": getattr(msg, "date", None).timestamp() if getattr(msg, "date", None) is not None else None,
+            })
+
         max_age = self.src.settings.max_message_age_hours * 3600
-        if max_age and msg.date is not None and time.time() - msg.date.timestamp() > max_age:
-            return None, "older_than_MAX_MESSAGE_AGE_HOURS"
+        text = (getattr(msg, "raw_text", None) or "").strip()
+        if max_age and getattr(msg, "date", None) is not None and time.time() - msg.date.timestamp() > max_age:
+            reason = "older_than_MAX_MESSAGE_AGE_HOURS"
+            return audit(reason, text), reason
         classified = self.classify(msg)
         if classified is not None:
-            return job(classified[0].value, classified[1]), None
+            kind, payload = classified
+            if kind.value == "unsupported":
+                reason = str(payload.get("reason") or "unsupported")
+                return audit(reason, text), reason
+            return job(kind.value, payload), None
         if getattr(msg, "action", None) is not None:
             return None, "service_message"
-        text = (getattr(msg, "raw_text", None) or "").strip()
         if text:  # link previews and other non-file media: deliver the text
             return job("text", {"text": text}), None
         media = getattr(msg, "media", None)
-        reason = "empty_message" if media is None else (
-            "sticker" if getattr(msg, "sticker", None) is not None else f"unsupported:{type(media).__name__}")
-        if tenant.send_unsupported_notice and media is not None:
-            return job("text", {"text": f"⚠️ پیام {msg.id} قابل انتقال نبود ({reason})"}), reason
-        return None, reason
+        if media is None:
+            return None, "empty_message"
+        reason = "sticker" if getattr(msg, "sticker", None) is not None else (
+            "poll" if getattr(msg, "poll", None) is not None else f"unsupported:{type(media).__name__}"
+        )
+        return audit(reason, text), reason
+
+    def _dump_album(self, key: tuple[str, str, str], items: list[dict[str, Any]],
+                    skips: list[tuple[int, str]]) -> int:
+        """Convert a matured album buffer into one ALBUM job + skip ledger entries."""
+        buf = self.albums.pop(key, None)
+        if buf is None:
+            return 0
+        members = sorted(buf["items"], key=lambda x: int(x["source_message_id"]))
+        known_skips = {mid for mid, _ in skips}
+        for mid, reason in buf["skips"]:
+            if mid not in known_skips:
+                skips.append((mid, reason))
+                known_skips.add(mid)
+        if not members:
+            return int(buf.get("last_id") or 0)
+        first_id = int(members[0]["source_message_id"])
+        specs = [it["payload"]["media"] for it in members if isinstance(it.get("payload"), dict) and it["payload"].get("media")]
+        caption = next((s.get("caption", "") for s in specs if s.get("caption")), "")
+        payload = {
+            "grouped_id": key[2],
+            "items": specs,
+            "caption": caption,
+            "source_message_ids": [int(it["source_message_id"]) for it in members],
+        }
+        items.append({"source_message_id": first_id, "kind": "album", "payload": payload})
+        for mid in payload["source_message_ids"][1:]:
+            if mid not in known_skips:
+                skips.append((mid, "album_member"))
+                known_skips.add(mid)
+        logger.info("buffered album %s as ALBUM job source_message_id=%s (%d items)",
+                    key[2], first_id, len(specs))
+        return int(max(payload["source_message_ids"]))
+
+    async def _flush(self, ids: dict[str, Any], items: list[dict[str, Any]],
+                     skips: list[tuple[int, str]], cursor: int, target: int) -> int:
+        """Commit items/skips up to target atomically, retaining any later ones."""
+        if target <= cursor:
+            return cursor
+        commit_items = [i for i in items if int(i["source_message_id"]) <= target]
+        commit_skips = [(mid, r) for mid, r in skips if mid <= target]
+        inserted, duplicates = await self._run(
+            commit_batch, self.db, ids["tenant_id"], ids["source"], commit_items, commit_skips,
+            target, self.src.settings.max_attempts, str(ids["route_id"]), str(ids["destination_chat_id"]),
+        )
+        self.inserted += inserted
+        logger.info("batch committed", extra={
+            **ids, "cursor_before": cursor, "cursor_after": target,
+            "discovered": len(commit_items) + len(commit_skips),
+            "jobs_inserted": inserted, "duplicates": duplicates,
+            "filtered": len(commit_skips),
+            "accepted_ids": [i["source_message_id"] for i in commit_items],
+            "filtered_ids": commit_skips,
+        })
+        items[:] = [i for i in items if int(i["source_message_id"]) > target]
+        skips[:] = [(mid, r) for mid, r in skips if mid > target]
+        return target
 
     async def _poll(self, tenant: Any, route: dict[str, Any], ids: dict[str, Any]) -> None:
         source = ids["source"]
+        scope = (tenant.id, source)
         entity = await self.src._entity(source)
         cursor = await self.src.db.get_cursor(tenant.id, source)
         if cursor is None:
             cursor = await self._baseline(entity, route)
             await self.src.db.set_cursor(tenant.id, source, cursor)
             logger.info("cursor initialised", extra={**ids, "cursor": cursor})
+
+        buffer_seconds = self.src.settings.album_buffer_seconds
+        items: list[dict[str, Any]] = []
+        skips: list[tuple[int, str]] = []
+
+        # Commit any album buffers whose debounce window has matured.
+        matured = sorted(
+            (key for key in self.albums if key[:2] == scope and self.albums[key]["deadline"] <= time.monotonic()),
+            key=lambda k: self.albums[k]["last_id"],
+        )
+        for key in matured:
+            last = self._dump_album(key, items, skips)
+            if last > cursor:
+                cursor = await self._flush(ids, items, skips, cursor, last)
+
         for _page in range(MAX_PAGES):
             start, seen = cursor, 0
-            items: list[dict[str, Any]] = []
-            skips: list[tuple[int, str]] = []
             newest = cursor
-
-            async def flush() -> None:
-                nonlocal cursor
-                if newest <= cursor:
-                    return
-                inserted, duplicates = await self._run(
-                    commit_batch, self.db, tenant.id, source, items, skips, newest,
-                    self.src.settings.max_attempts, str(route["route_id"]), str(route["destination_chat_id"]))
-                self.inserted += inserted
-                logger.info("batch committed", extra={
-                    **ids, "cursor_before": cursor, "cursor_after": newest, "discovered": len(items) + len(skips),
-                    "jobs_inserted": inserted, "duplicates": duplicates, "filtered": len(skips),
-                    "accepted_ids": [i["source_message_id"] for i in items], "filtered_ids": skips})
-                cursor = newest
-                items.clear()
-                skips.clear()
+            pending_album = False
 
             try:
                 async for msg in self.src.client.iter_messages(entity, min_id=cursor, reverse=True, limit=PAGE):
@@ -321,23 +410,58 @@ class Ingestor:
                     except Exception as exc:  # one bad message must not wedge the source
                         logger.exception("cannot classify message", extra={**ids, "message_id": msg.id})
                         item, reason = None, f"classify_error:{type(exc).__name__}"
+                    gid = getattr(msg, "grouped_id", None)
+                    if gid is not None:
+                        key = (*scope, str(gid))
+                        buf = self.albums.get(key)
+                        if buf is None:
+                            buf = {
+                                "items": [], "skips": [], "first_id": int(msg.id),
+                                "last_id": int(msg.id),
+                                "deadline": time.monotonic() + buffer_seconds,
+                            }
+                            self.albums[key] = buf
+                        if item is not None:
+                            buf["items"].append(item)
+                        if reason:
+                            buf["skips"].append((int(msg.id), reason))
+                        buf["last_id"] = max(buf["last_id"], int(msg.id))
+                        newest = max(newest, int(msg.id))
+                        if buffer_seconds <= 0:
+                            last = self._dump_album(key, items, skips)
+                            cursor = await self._flush(ids, items, skips, cursor, max(newest, last))
+                        else:
+                            # Hold the cursor before this album until the buffer matures:
+                            # no partial album can be committed, and restart re-reads it in full.
+                            pending_album = True
+                            break
+                        continue
                     if item:
                         items.append(item)
                     if reason:
-                        skips.append((msg.id, reason))
-                        logger.warning("message filtered", extra={**ids, "message_id": msg.id, "reason": reason})
-                    newest = max(newest, msg.id)
+                        skips.append((int(msg.id), reason))
+                    newest = max(newest, int(msg.id))
                     if seen % CHUNK == 0:
-                        await flush()
+                        cursor = await self._flush(ids, items, skips, cursor, newest)
             except Exception:
-                await flush()  # keep what was read; history is ascending, so no gap
+                if not pending_album:
+                    cursor = await self._flush(ids, items, skips, cursor, newest)
                 raise
-            await flush()
+
+            first_buffered = min(
+                (b["first_id"] for k, b in self.albums.items() if k[:2] == scope),
+                default=None,
+            )
+            target = min(newest, first_buffered - 1) if first_buffered is not None else newest
+            cursor = await self._flush(ids, items, skips, cursor, target)
 
             full = seen >= PAGE and cursor > start
             backlog = 0
             if full:
-                latest = await self.src.client.get_messages(entity, limit=1)
+                latest = await asyncio.wait_for(
+                    self.src.client.get_messages(entity, limit=1),
+                    timeout=self.src.settings.telegram_call_timeout,
+                )
                 backlog = max(0, (latest[0].id if latest else cursor) - cursor)
                 logger.info("catching up", extra={**ids, "backlog_estimate": backlog})
             await self._run(set_state, self.db, tenant.id, source, catching_up=int(full), backlog=backlog)

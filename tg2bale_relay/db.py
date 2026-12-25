@@ -18,7 +18,7 @@ from typing import Any, Iterator
 
 from .models import Job
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     kind TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending','processing','done','failed')),
+        CHECK (status IN ('pending','processing','done','failed','parked')),
     attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL,
     next_run_at REAL NOT NULL,
@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_error TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
+    parked_at REAL,
+    delivery_state TEXT,
     UNIQUE (tenant_id, source, source_message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, next_run_at);
@@ -92,6 +94,7 @@ CREATE TABLE IF NOT EXISTS video_parts (
         CHECK (status IN ('pending','sending','failed','done')),
     bale_message_id TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
+    attempt_id TEXT,
     last_error TEXT,
     note TEXT,
     created_at REAL NOT NULL,
@@ -141,6 +144,19 @@ CREATE TABLE IF NOT EXISTS control_panel (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    level TEXT NOT NULL,
+    tenant_id TEXT,
+    source TEXT,
+    source_message_id INTEGER,
+    job_id INTEGER,
+    code TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(ts);
 """
 
 
@@ -157,23 +173,119 @@ class Database:
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=30000")
+        # Keep FK definitions stable across the jobs-table rebuild (cannot be toggled inside a tx).
+        self.conn.execute("PRAGMA legacy_alter_table=ON")
         with self._tx():
+            self._migrate_locked()
+
+    # ---- schema migrations -------------------------------------------
+    def _meta_get(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return None if row is None else str(row["value"])
+
+    def _meta_set(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta(key,value) VALUES (?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+    def _table_columns(self, table: str) -> set[str]:
+        return {str(r["name"]) for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    def _ensure_column(self, table: str, name: str, ddl: str) -> None:
+        if name not in self._table_columns(table):
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+    def _jobs_check_sql(self) -> str:
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone()
+        return str(row["sql"] if row else "" or "")
+
+    def _migrate_locked(self) -> None:
+        """Idempotent, additive schema migration. Preserves all existing rows/columns."""
+        tables = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        cur_ver = 0
+        if "meta" in tables:
+            raw = self._meta_get("schema_version")
+            if raw and raw.isdigit():
+                cur_ver = int(raw)
+        if "jobs" not in tables:
             for stmt in filter(None, (s.strip() for s in SCHEMA.split(";\n"))):
                 self.conn.execute(stmt)
-            self.conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
-        self._migrate_jobs()
+            self._meta_set("schema_version", str(SCHEMA_VERSION))
+            tables = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            cur_ver = SCHEMA_VERSION
+
+        # Additive columns and tables (safe for v1/v2/v3 databases).
+        self._ensure_column("jobs", "route_id", "route_id TEXT")
+        self._ensure_column("jobs", "destination_chat_id", "destination_chat_id TEXT")
+        self._ensure_column("jobs", "parked_at", "parked_at REAL")
+        self._ensure_column("jobs", "delivery_state", "delivery_state TEXT")
+        if "video_parts" in tables:
+            self._ensure_column("video_parts", "attempt_id", "attempt_id TEXT")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            level TEXT NOT NULL,
+            tenant_id TEXT,
+            source TEXT,
+            source_message_id INTEGER,
+            job_id INTEGER,
+            code TEXT NOT NULL,
+            detail TEXT NOT NULL
+        )""")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(ts)")
+        if cur_ver < 3 or "'parked'" not in self._jobs_check_sql():
+            self._migrate_jobs_status_check_v3()
+        self._meta_set("schema_version", str(SCHEMA_VERSION))
+
+    def _migrate_jobs_status_check_v3(self) -> None:
+        """SQLite cannot ALTER a CHECK constraint: rebuild jobs preserving all columns/indexes."""
+        if "'parked'" in self._jobs_check_sql():
+            return
+        self.conn.execute("ALTER TABLE jobs RENAME TO jobs_old")
+        old_cols = self._table_columns("jobs_old")
+        self.conn.execute("""CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            source_message_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending','processing','done','failed','parked')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL,
+            next_run_at REAL NOT NULL,
+            lease_until REAL,
+            lease_owner TEXT,
+            last_error TEXT,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            parked_at REAL,
+            delivery_state TEXT,
+            route_id TEXT,
+            destination_chat_id TEXT,
+            UNIQUE (tenant_id, source, source_message_id)
+        )""")
+        copy_cols = [
+            "id", "tenant_id", "source", "source_message_id", "kind", "payload", "status",
+            "attempts", "max_attempts", "next_run_at", "lease_until", "lease_owner",
+            "last_error", "created_at", "updated_at", "parked_at", "delivery_state",
+            "route_id", "destination_chat_id",
+        ]
+        sel = [c if c in old_cols else f"NULL AS {c}" for c in copy_cols]
+        self.conn.execute(
+            f"INSERT INTO jobs({','.join(copy_cols)}) SELECT {','.join(sel)} FROM jobs_old"
+        )
+        self.conn.execute("DROP TABLE jobs_old")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, next_run_at)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_order ON jobs(tenant_id, source, source_message_id, status)")
 
     def _migrate_jobs(self) -> None:
-        with self._tx() as c:
-            columns = {row[1] for row in c.execute("PRAGMA table_info(jobs)").fetchall()}
-            if "route_id" not in columns:
-                c.execute("ALTER TABLE jobs ADD COLUMN route_id TEXT")
-            if "destination_chat_id" not in columns:
-                c.execute("ALTER TABLE jobs ADD COLUMN destination_chat_id TEXT")
-            c.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
+        """Compatibility wrapper for older callers."""
+        with self._tx():
+            self._migrate_locked()
 
     # ---- plumbing -----------------------------------------------------
     @contextmanager
@@ -461,7 +573,8 @@ class Database:
         """Atomically claim the oldest runnable job.
 
         Per (tenant, source) ordering: a job is runnable only if no EARLIER
-        message from the same source is still pending or processing.
+        message from the same source is still pending or processing. Parked
+        poison jobs are ignored so they cannot block later messages forever.
         """
         now = time.time()
         with self._tx() as c:
@@ -485,6 +598,16 @@ class Database:
             )
             row = c.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
         return Job.from_row(row)
+
+    def park_job(self, job_id: int, error: str) -> None:
+        """Park a poison job: operator-visible dead letter that does not block its source."""
+        now = time.time()
+        with self._tx() as c:
+            c.execute(
+                """UPDATE jobs SET status='parked', last_error=?, parked_at=?, lease_until=NULL,
+                   lease_owner=NULL, updated_at=? WHERE id=?""",
+                (error[:2000], now, now, job_id),
+            )
 
     def complete_job(self, job_id: int) -> None:
         self._finish(job_id, "done", None)
@@ -572,9 +695,38 @@ class Database:
                 args += (source,)
             return c.execute(sql, args).rowcount
 
+    def requeue_parked(self, tenant_id: str | None = None) -> int:
+        now = time.time()
+        with self._tx() as c:
+            sql = "UPDATE jobs SET status='pending', attempts=0, parked_at=NULL, next_run_at=?, updated_at=? WHERE status='parked'"
+            args: tuple = (now, now)
+            if tenant_id:
+                sql += " AND tenant_id=?"
+                args += (tenant_id,)
+            return c.execute(sql, args).rowcount
+
+    def add_audit(
+        self, *, level: str, code: str, detail: str,
+        tenant_id: str | None = None, source: str | None = None,
+        source_message_id: int | None = None, job_id: int | None = None,
+    ) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO audit_events(ts,level,tenant_id,source,source_message_id,job_id,code,detail) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (time.time(), level, tenant_id, source, source_message_id, job_id, code, detail[:4000]),
+            )
+
+    def recent_audit(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._all(
+            "SELECT ts,level,tenant_id,source,source_message_id,job_id,code,detail "
+            "FROM audit_events ORDER BY id DESC LIMIT ?", (limit,)
+        )
+        return [dict(r) for r in rows]
+
     def status_counts(self) -> dict[str, int]:
         rows = self._all("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")
-        out = {"pending": 0, "processing": 0, "done": 0, "failed": 0}
+        out = {"pending": 0, "processing": 0, "done": 0, "failed": 0, "parked": 0}
         out.update({r["status"]: int(r["n"]) for r in rows})
         return out
 
@@ -594,11 +746,15 @@ class Database:
         return None if row is None or row["t"] is None else max(0.0, row["t"] - time.time())
 
     # ---- dedup ledger -------------------------------------------------
-    def get_media_hash(self, tenant_id: str, destination: str, sha256: str) -> str | None:
-        row = self._one(
-            "SELECT COALESCE(bale_message_id,'') AS m FROM media_hashes WHERE tenant_id=? AND destination=? AND sha256=?",
-            (tenant_id, destination, sha256),
-        )
+    def get_media_hash(
+        self, tenant_id: str, destination: str, sha256: str, *, within_seconds: float | None = None
+    ) -> str | None:
+        sql = "SELECT COALESCE(bale_message_id,'') AS m FROM media_hashes WHERE tenant_id=? AND destination=? AND sha256=?"
+        args: tuple = (tenant_id, destination, sha256)
+        if within_seconds is not None:
+            sql += " AND created_at >= ?"
+            args += (time.time() - within_seconds,)
+        row = self._one(sql, args)
         return None if row is None else row["m"]
 
     def store_media_hash(self, tenant_id: str, destination: str, sha256: str, message_id: str | None) -> None:
@@ -696,6 +852,7 @@ class Database:
                 "DELETE FROM jobs WHERE status='done' AND updated_at < ?", (cutoff,)
             ).rowcount
             c.execute("DELETE FROM media_hashes WHERE created_at < ?", (time.time() - 90 * 86400,))
+            c.execute("DELETE FROM audit_events WHERE ts < ?", (time.time() - max(retention_days, 30) * 86400,))
         return n
 
     def integrity_check(self) -> str:
