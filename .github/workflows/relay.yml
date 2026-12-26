@@ -27,6 +27,7 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
       DATA_DIR: ${{ github.workspace }}/data
+      TENANTS_FILE: ${{ github.workspace }}/tenants.json
       RUN_SECONDS: ${{ inputs.run_seconds || vars.RUN_SECONDS || '20400' }}
       DRAIN_SECONDS: ${{ vars.DRAIN_SECONDS || '300' }}
       LOG_JSON: "true"
