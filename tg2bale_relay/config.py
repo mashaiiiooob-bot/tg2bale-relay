@@ -234,6 +234,8 @@ class TenantConfig:
     sources: tuple[str, ...]
     bale: BaleConfig
     send_unsupported_notice: bool = False
+    standby_delay_seconds: int = 0
+    standby_state_url: str = ""
 
 
 def normalize_source(value: Any) -> str:
@@ -251,21 +253,33 @@ def normalize_source(value: Any) -> str:
 
 def load_tenants(settings: Settings, env: Mapping[str, str] | None = None) -> list[TenantConfig]:
     env = os.environ if env is None else env
+    # Tenants may come from TENANTS_JSON (secret) and/or the tenants file in
+    # the repo; both are merged, with the secret winning on duplicate ids so
+    # extra routes can be added in the file without touching the secret.
+    sources: list[tuple[str, str]] = []
     if settings.tenants_json.strip():
-        raw_text = settings.tenants_json
-        origin = "TENANTS_JSON"
-    elif settings.tenants_file.is_file():
-        raw_text = settings.tenants_file.read_text(encoding="utf-8")
-        origin = str(settings.tenants_file)
-    else:
+        sources.append((settings.tenants_json, "TENANTS_JSON"))
+    if settings.tenants_file.is_file():
+        sources.append((settings.tenants_file.read_text(encoding="utf-8"), str(settings.tenants_file)))
+    if not sources:
         raise ConfigError("no tenants configured: set TENANTS_JSON or provide TENANTS_FILE")
-    try:
-        doc = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"{origin} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
-    items = doc.get("tenants") if isinstance(doc, dict) else doc
-    if not isinstance(items, list) or not items:
-        raise ConfigError(f"{origin} must contain a non-empty 'tenants' list")
+    items: list[Any] = []
+    merged_ids: set[str] = set()
+    for raw_text, origin in sources:
+        try:
+            doc = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{origin} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
+        doc_items = doc.get("tenants") if isinstance(doc, dict) else doc
+        if not isinstance(doc_items, list) or not doc_items:
+            raise ConfigError(f"{origin} must contain a non-empty 'tenants' list")
+        for entry in doc_items:
+            entry_id = str(entry.get("id", "")).strip() if isinstance(entry, dict) else ""
+            if entry_id and entry_id in merged_ids:
+                continue
+            if entry_id:
+                merged_ids.add(entry_id)
+            items.append(entry)
 
     tenants: list[TenantConfig] = []
     seen: set[str] = set()
@@ -315,6 +329,8 @@ def load_tenants(settings: Settings, env: Mapping[str, str] | None = None) -> li
                     timeout_seconds=float(opts.get("bale_timeout_seconds", 600)),
                 ),
                 send_unsupported_notice=bool(opts.get("send_unsupported_notice", False)),
+                standby_delay_seconds=max(0, int(opts.get("standby_delay_seconds", 0) or 0)),
+                standby_state_url=str(opts.get("standby_state_url", "") or "").strip(),
             )
         )
     return tenants

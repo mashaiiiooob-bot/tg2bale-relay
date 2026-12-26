@@ -58,7 +58,8 @@ def _set_state(c: Any, tenant: str, source: str, values: dict[str, Any]) -> None
 
 
 def commit_batch(db: Any, tenant: str, source: str, items: list[dict[str, Any]], skips: list[tuple[int, str]],
-                 cursor: int, max_attempts: int, route_id: str, destination: str) -> tuple[int, int]:
+                 cursor: int, max_attempts: int, route_id: str, destination: str,
+                 delay_seconds: float = 0) -> tuple[int, int]:
     """Record jobs, skips and the cursor atomically. Returns (inserted, duplicates)."""
     now = time.time()
     inserted = 0
@@ -71,7 +72,8 @@ def commit_batch(db: Any, tenant: str, source: str, items: list[dict[str, Any]],
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(tenant_id, source, source_message_id) DO NOTHING""",
                 (tenant, source, item["source_message_id"], item["kind"],
-                 json.dumps(item["payload"], ensure_ascii=False), max_attempts, now, now, now,
+                 json.dumps(item["payload"], ensure_ascii=False), max_attempts,
+                 now + max(0.0, delay_seconds), now, now,
                  route_id, destination),
             ).rowcount
         for message_id, reason in skips:
@@ -303,7 +305,8 @@ class Ingestor:
                     return
                 inserted, duplicates = await self._run(
                     commit_batch, self.db, tenant.id, source, items, skips, newest,
-                    self.src.settings.max_attempts, str(route["route_id"]), str(route["destination_chat_id"]))
+                    self.src.settings.max_attempts, str(route["route_id"]), str(route["destination_chat_id"]),
+                    float(getattr(tenant, "standby_delay_seconds", 0) or 0))
                 self.inserted += inserted
                 logger.info("batch committed", extra={
                     **ids, "cursor_before": cursor, "cursor_after": newest, "discovered": len(items) + len(skips),

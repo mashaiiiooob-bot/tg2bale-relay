@@ -8,6 +8,8 @@ import math
 import os
 import re
 import shutil
+import urllib.request
+import json as _json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -101,6 +103,10 @@ class DeliveryEngine:
         rt = self.runtimes.get(job.tenant_id)
         if rt is None:
             raise PermanentError(f"unknown tenant {job.tenant_id!r}")
+        if rt.config.standby_state_url and await self._standby_already_posted(job, rt):
+            logger.info("standby: primary path already posted, skipping", extra={"job_id": job.id})
+            job.payload["duplicate"] = True
+            return
         if job.kind == JobKind.TEXT:
             await self._deliver_text(job, rt)
             return
@@ -118,6 +124,28 @@ class DeliveryEngine:
                 await self._deliver_single(job, rt, spec, path)
         if self.settings.video_split_cleanup or not split:
             await self.discard(job)
+
+
+    async def _standby_already_posted(self, job: Job, rt: TenantRuntime) -> bool:
+        """Standby tenants only deliver if the primary path has not already
+        posted this source message, as recorded in a small public state file
+        ({"last_posted_source_id": N}) maintained by the primary path.
+        Any fetch/parse failure means "not confirmed posted" and the standby
+        delivers, so a broken state file cannot silently drop messages."""
+        def fetch() -> int | None:
+            req = urllib.request.Request(rt.config.standby_state_url,
+                                         headers={"User-Agent": "tg2bale-relay-standby"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                doc = _json.loads(resp.read().decode("utf-8"))
+            value = doc.get("last_posted_source_id")
+            return int(value) if value is not None else None
+        try:
+            last_posted = await asyncio.to_thread(fetch)
+        except Exception as exc:
+            logger.warning("standby state check failed, delivering anyway: %s", exc,
+                           extra={"job_id": job.id})
+            return False
+        return last_posted is not None and last_posted >= job.source_message_id
 
     # ------------------------------------------------------------- text
     async def _deliver_text(self, job: Job, rt: TenantRuntime) -> None:
