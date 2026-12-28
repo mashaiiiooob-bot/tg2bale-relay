@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import os
 import re
 import shutil
+import urllib.error
+import urllib.parse
 import urllib.request
 import json as _json
 from dataclasses import dataclass
@@ -109,6 +112,7 @@ class DeliveryEngine:
             return
         if job.kind == JobKind.TEXT:
             await self._deliver_text(job, rt)
+            await self._standby_writeback(job, rt)
             return
         if "media" not in job.payload:
             raise PermanentError("media job without media spec")
@@ -124,28 +128,108 @@ class DeliveryEngine:
                 await self._deliver_single(job, rt, spec, path)
         if self.settings.video_split_cleanup or not split:
             await self.discard(job)
+        await self._standby_writeback(job, rt)
 
+
+    # ------------------------------------------------------------ standby
+    @staticmethod
+    def _parse_raw_github(url: str) -> tuple[str, str, str, str] | None:
+        """raw.githubusercontent.com/<owner>/<repo>/<branch>/<path> -> parts."""
+        parsed = urllib.parse.urlparse(url)
+        if parsed.netloc != "raw.githubusercontent.com":
+            return None
+        parts = [urllib.parse.unquote(x) for x in parsed.path.split("/") if x]
+        if len(parts) < 4:
+            return None
+        return parts[0], parts[1], parts[2], "/".join(parts[3:])
+
+    @staticmethod
+    def _github_token() -> str | None:
+        return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
+
+    def _standby_api_url(self, rt: TenantRuntime) -> tuple[str, str] | None:
+        """(contents API url, branch) for the standby state file, if usable."""
+        parsed = self._parse_raw_github(rt.config.standby_state_url or "")
+        if parsed is None or not self._github_token():
+            return None
+        owner, repo, branch, path = parsed
+        quoted = "/".join(urllib.parse.quote(x) for x in path.split("/"))
+        return (f"https://api.github.com/repos/{owner}/{repo}/contents/{quoted}"
+                f"?ref={urllib.parse.quote(branch)}", branch)
+
+    def _api_request(self, url: str, method: str = "GET",
+                     payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = _json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "User-Agent": "tg2bale-relay-standby",
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self._github_token()}",
+            "Content-Type": "application/json",
+        })
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return _json.loads(resp.read().decode("utf-8"))
+
+    def _fetch_standby_state(self, rt: TenantRuntime) -> tuple[dict[str, Any], str | None]:
+        """(state doc, blob sha or None). Prefers the GitHub contents API
+        (uncached) over the raw URL (CDN-cached). Raises on failure."""
+        api = self._standby_api_url(rt)
+        if api is not None:
+            doc = self._api_request(api[0])
+            content = base64.b64decode(doc["content"]).decode("utf-8")
+            return _json.loads(content), doc.get("sha")
+        req = urllib.request.Request(rt.config.standby_state_url,
+                                     headers={"User-Agent": "tg2bale-relay-standby"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return _json.loads(resp.read().decode("utf-8")), None
 
     async def _standby_already_posted(self, job: Job, rt: TenantRuntime) -> bool:
         """Standby tenants only deliver if the primary path has not already
-        posted this source message, as recorded in a small public state file
-        ({"last_posted_source_id": N}) maintained by the primary path.
-        Any fetch/parse failure means "not confirmed posted" and the standby
-        delivers, so a broken state file cannot silently drop messages."""
-        def fetch() -> int | None:
-            req = urllib.request.Request(rt.config.standby_state_url,
-                                         headers={"User-Agent": "tg2bale-relay-standby"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                doc = _json.loads(resp.read().decode("utf-8"))
-            value = doc.get("last_posted_source_id")
-            return int(value) if value is not None else None
+        posted this source message, as recorded in a small state file
+        ({"last_posted_source_id": N}) maintained by the primary path and by
+        this relay's own write-back. Fail CLOSED: if the state cannot be
+        confirmed, raise TransientError so the job retries later instead of
+        risking a duplicate post."""
         try:
-            last_posted = await asyncio.to_thread(fetch)
+            doc, _sha = await asyncio.to_thread(self._fetch_standby_state, rt)
+            value = doc.get("last_posted_source_id")
+            last_posted = int(value) if value is not None else None
         except Exception as exc:
-            logger.warning("standby state check failed, delivering anyway: %s", exc,
-                           extra={"job_id": job.id})
-            return False
+            raise TransientError(f"standby state check failed, retrying: {exc}") from exc
         return last_posted is not None and last_posted >= job.source_message_id
+
+    async def _standby_writeback(self, job: Job, rt: TenantRuntime) -> None:
+        """After this relay delivers a standby message, record it in the
+        shared state file (raise-only) so the primary path and future relay
+        runs can see it and never repeat it. Best-effort: the message is
+        already delivered, so failures only log."""
+        if not rt.config.standby_state_url or self._standby_api_url(rt) is None:
+            return
+        def write() -> None:
+            api_url, branch = self._standby_api_url(rt)  # type: ignore[misc]
+            put_url = api_url.split("?")[0]
+            for _attempt in range(3):
+                doc, sha = self._fetch_standby_state(rt)
+                current = doc.get("last_posted_source_id")
+                if current is not None and int(current) >= job.source_message_id:
+                    return
+                doc["last_posted_source_id"] = job.source_message_id
+                body = (_json.dumps(doc, ensure_ascii=False) + "\n").encode()
+                try:
+                    self._api_request(put_url, method="PUT", payload={
+                        "message": f"WarRoom standby state: posted up to {job.source_message_id}",
+                        "content": base64.b64encode(body).decode(),
+                        "sha": sha,
+                        "branch": branch,
+                    })
+                    return
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 409:
+                        raise
+            raise RuntimeError("standby write-back kept conflicting (409)")
+        try:
+            await asyncio.to_thread(write)
+        except Exception as exc:
+            logger.warning("standby write-back failed: %s", exc, extra={"job_id": job.id})
 
     # ------------------------------------------------------------- text
     async def _deliver_text(self, job: Job, rt: TenantRuntime) -> None:
