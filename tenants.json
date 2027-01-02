@@ -39,6 +39,7 @@
         "bale_timeout_seconds": 600,
         "send_unsupported_notice": false,
         "standby_delay_seconds": 600,
+        "standby_source": "@warroom",
         "standby_state_url": "https://raw.githubusercontent.com/mashaiiiooob-bot/tg2bale-relay/main/standby/warroom-state.json"
       }
     }
