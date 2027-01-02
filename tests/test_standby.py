@@ -14,14 +14,15 @@ RAW = "https://raw.githubusercontent.com/o/r/main/standby/warroom-state.json"
 
 class Cfg:
     standby_state_url = RAW
+    standby_source = "@warroom"
 
 
 def make_engine():
     return DeliveryEngine.__new__(DeliveryEngine)
 
 
-def make_job(sid=100):
-    return Job(id=1, tenant_id="warroom", source="@warroom",
+def make_job(sid=100, source="@warroom"):
+    return Job(id=1, tenant_id="warroom", source=source,
                source_message_id=sid, kind=JobKind.TEXT, payload={})
 
 
@@ -43,6 +44,37 @@ class StandbyTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(eng, "_fetch_standby_state",
                           return_value=({"last_posted_source_id": 99}, "sha")):
             self.assertFalse(await eng._standby_already_posted(make_job(100), make_rt()))
+
+    async def test_other_source_ignored(self):
+        # Regression 2027-01-02: another channel routed through the warroom
+        # tenant pushed the watermark to 126345 (warroom itself was 31659).
+        eng = make_engine()
+        other = make_job(126345, source="@some_other_channel")
+        with patch.object(eng, "_fetch_standby_state") as fetch:
+            self.assertFalse(await eng._standby_already_posted(other, make_rt()))
+            fetch.assert_not_called()
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "t"}), \
+             patch.object(eng, "_fetch_standby_state") as fetch, \
+             patch.object(eng, "_api_request") as api:
+            await eng._standby_writeback(other, make_rt())
+            fetch.assert_not_called()
+            api.assert_not_called()
+
+    async def test_doc_source_mismatch_ignored(self):
+        # Even without a configured standby_source, the state doc's own
+        # "source" field must gate the watermark.
+        eng = make_engine()
+        rt = make_rt()
+        rt.config = type("C", (), {"standby_state_url": RAW, "standby_source": ""})()
+        other = make_job(126345, source="@some_other_channel")
+        doc = {"source": "@warroom", "last_posted_source_id": 31659}
+        with patch.object(eng, "_fetch_standby_state", return_value=(doc, "sha")):
+            self.assertFalse(await eng._standby_already_posted(other, rt))
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "t"}), \
+             patch.object(eng, "_fetch_standby_state", return_value=(doc, "sha")), \
+             patch.object(eng, "_api_request") as api:
+            await eng._standby_writeback(other, rt)
+            api.assert_not_called()
 
     async def test_check_fails_closed(self):
         eng = make_engine()
