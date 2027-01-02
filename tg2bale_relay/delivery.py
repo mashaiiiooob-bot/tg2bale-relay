@@ -133,6 +133,37 @@ class DeliveryEngine:
 
     # ------------------------------------------------------------ standby
     @staticmethod
+    def _norm_source(value: Any) -> str:
+        text = str(value or "").strip().lower()
+        for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+        return text.strip("/").lstrip("@")
+
+    @classmethod
+    def _standby_applies(cls, job: Job, rt: TenantRuntime,
+                         doc: dict[str, Any] | None = None) -> bool:
+        """True only for the one source the standby watermark belongs to.
+
+        A tenant can carry routes for many sources (e.g. the warroom tenant
+        also relays other war-news channels to the same Bale channel).
+        Message IDs are per-channel, so applying the @warroom watermark to
+        another channel both skips its messages as 'already posted' and,
+        via write-back, corrupts the watermark with that channel's IDs
+        (observed 2027-01-02: watermark pushed to 126345 while @warroom
+        was at 31659). The configured standby_source decides; the state
+        doc's own "source" field is a second, independent check.
+        """
+        configured = cls._norm_source(getattr(rt.config, "standby_source", ""))
+        if configured and cls._norm_source(job.source) != configured:
+            return False
+        if doc is not None:
+            doc_source = cls._norm_source(doc.get("source"))
+            if doc_source and cls._norm_source(job.source) != doc_source:
+                return False
+        return True
+
+    @staticmethod
     def _parse_raw_github(url: str) -> tuple[str, str, str, str] | None:
         """raw.githubusercontent.com/<owner>/<repo>/<branch>/<path> -> parts."""
         parsed = urllib.parse.urlparse(url)
@@ -189,8 +220,12 @@ class DeliveryEngine:
         this relay's own write-back. Fail CLOSED: if the state cannot be
         confirmed, raise TransientError so the job retries later instead of
         risking a duplicate post."""
+        if not self._standby_applies(job, rt):
+            return False
         try:
             doc, _sha = await asyncio.to_thread(self._fetch_standby_state, rt)
+            if not self._standby_applies(job, rt, doc):
+                return False
             value = doc.get("last_posted_source_id")
             last_posted = int(value) if value is not None else None
         except Exception as exc:
@@ -204,11 +239,15 @@ class DeliveryEngine:
         already delivered, so failures only log."""
         if not rt.config.standby_state_url or self._standby_api_url(rt) is None:
             return
+        if not self._standby_applies(job, rt):
+            return
         def write() -> None:
             api_url, branch = self._standby_api_url(rt)  # type: ignore[misc]
             put_url = api_url.split("?")[0]
             for _attempt in range(3):
                 doc, sha = self._fetch_standby_state(rt)
+                if not self._standby_applies(job, rt, doc):
+                    return
                 current = doc.get("last_posted_source_id")
                 if current is not None and int(current) >= job.source_message_id:
                     return
