@@ -236,6 +236,10 @@ class TenantConfig:
     send_unsupported_notice: bool = False
     standby_delay_seconds: int = 0
     standby_state_url: str = ""
+    # The ONE source the standby watermark belongs to (e.g. "@warroom").
+    # A tenant may carry routes for many other sources; their message IDs
+    # must never be compared against, or written into, this watermark.
+    standby_source: str = ""
 
 
 def normalize_source(value: Any) -> str:
@@ -331,6 +335,8 @@ def load_tenants(settings: Settings, env: Mapping[str, str] | None = None) -> li
                 send_unsupported_notice=bool(opts.get("send_unsupported_notice", False)),
                 standby_delay_seconds=max(0, int(opts.get("standby_delay_seconds", 0) or 0)),
                 standby_state_url=str(opts.get("standby_state_url", "") or "").strip(),
+                standby_source=(normalize_source(opts["standby_source"])
+                                if str(opts.get("standby_source", "") or "").strip() else ""),
             )
         )
     return tenants
