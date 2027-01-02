@@ -303,10 +303,16 @@ class Ingestor:
                 nonlocal cursor
                 if newest <= cursor:
                     return
+                # Standby delay belongs to the ONE standby source only;
+                # other routes on the same tenant deliver immediately.
+                standby_source = str(getattr(tenant, "standby_source", "") or "")
+                delay = float(getattr(tenant, "standby_delay_seconds", 0) or 0)
+                if standby_source and source.lower().lstrip("@") != standby_source.lower().lstrip("@"):
+                    delay = 0.0
                 inserted, duplicates = await self._run(
                     commit_batch, self.db, tenant.id, source, items, skips, newest,
                     self.src.settings.max_attempts, str(route["route_id"]), str(route["destination_chat_id"]),
-                    float(getattr(tenant, "standby_delay_seconds", 0) or 0))
+                    delay)
                 self.inserted += inserted
                 logger.info("batch committed", extra={
                     **ids, "cursor_before": cursor, "cursor_after": newest, "discovered": len(items) + len(skips),
